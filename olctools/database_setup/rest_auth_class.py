@@ -20,7 +20,7 @@ GNU General Public License for more details.
 
 The test databases can be reached at https://pubmlst.org/test/.
 To use these, sign up for a PubMLST account
-(https://pubmlst.org/site_accounts.shtml) and link this account with the 
+(https://pubmlst.org/site_accounts.shtml) and link this account with the
 pubmlst_test_seqdef and pubmlst_test_isolates databases
 (https://pubmlst.org/site_accounts.shtml#registering_with_databases)
 
@@ -32,6 +32,7 @@ modified by adamkoziol
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 import getpass
+import logging
 import multiprocessing
 import os
 import re
@@ -55,11 +56,7 @@ from selenium import webdriver
 # Disable insecure request warnings
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Install the correct version of chromedriver
-chromedriver_autoinstaller.install()
-
-
-class REST(object):
+class REST:
     """
     Uses the rauth library to authenticate with the REST interface of a BIGSdb
     database, and download the profile and allele files
@@ -70,25 +67,25 @@ class REST(object):
         Run the appropriate methods in the correct order
         """
         self.secret_finder()
-        print('Located secrets')
+        self.logger.info('Located secrets')
 
         self.parse_access_token()
-        print('Parsed access token')
+        self.logger.info('Parsed access token')
 
         self.get_session_token()
-        print('Got session token')
+        self.logger.info('Got session token')
 
         self.parse_session_token()
-        print('Parsed session token')
+        self.logger.info('Parsed session token')
 
         self.get_route()
-        print('Got route')
+        self.logger.info('Got route')
 
         self.download_profile()
-        print('Downloaded profile')
+        self.logger.info('Downloaded profile')
 
         self.find_loci()
-        print(f'Found {self.loci_url} loci')
+        self.logger.debug('Found loci URLs: \n%s', '\n'.join(self.loci_url))
 
         self.download_loci()
 
@@ -106,14 +103,14 @@ class REST(object):
             self.consumer_key = secret_list[0]
             self.consumer_secret = secret_list[1]
         else:
-            print(
+            self.logger.error(
                 '"Cannot find the secret.txt file required for authorization. '
                 'Please ensure that this file exists, and that the supplied '
                 'consumer key is on the first line, and the consumer secret '
                 'is on the second line. Contact keith.jolley@zoo.ox.ac.uk for'
                 ' an account, and the necessary keys'
             )
-            quit()
+            raise SystemExit
 
     def parse_access_token(self):
         """
@@ -123,16 +120,18 @@ class REST(object):
         # Ensure that the access_token file exists
         if os.path.isfile(access_file):
             # Initialise a list to store the secret and token
-            access_list = list()
+            access_list = []
             with open(access_file, 'r', encoding='utf-8') as access_token:
                 for line in access_token:
+                    # Split the description e.g. secret= from the line
                     _, data = line.split('=')
                     access_list.append(data.rstrip())
             # Set the variables appropriately
             self.access_secret = access_list[0]
             self.access_token = access_list[1]
+        # If the file doesn't exist, request a new access token
         else:
-            print('Missing access_token')
+            self.logger.warning('Missing access_token')
             self.get_request_token()
             self.get_access_token()
 
@@ -201,7 +200,7 @@ class REST(object):
         """
         Request an access token
         """
-        print("Authorizing access")
+        self.logger.info("Authorizing access")
         # Set URL to use for the verification
         authorize_url = (
             self.test_web_url + '&page=authorizeClient&oauth_token='
@@ -219,6 +218,9 @@ class REST(object):
                 login_user=login_user,
                 login_pass=login_pass
             )
+        except ValueError:
+            print('Visit this URL in your browser: ' + authorize_url)
+            verifier = input('Enter oauth_verifier from browser: ')
         except selenium.common.exceptions.SessionNotCreatedException:
             try:
                 # Attempt to install the correct version of chromedriver
@@ -228,7 +230,8 @@ class REST(object):
                     '--trusted-host files.pythonhosted.org '
                     '--trusted-host pypi.python.org '
                 )
-                
+
+                # Import the chromedriver_autoinstaller module
                 verifier = self.selenium_authorise(
                     authorize_url=authorize_url,
                     login_user=login_user,
@@ -236,11 +239,16 @@ class REST(object):
                 )
             except (
                 ModuleNotFoundError,
-                selenium.common.exceptions.SessionNotCreatedException
+                selenium.common.exceptions.SessionNotCreatedException,
+                ValueError,
             ):
                 print('Visit this URL in your browser: ' + authorize_url)
                 # Use the user input to set the verifier code
                 verifier = input('Enter oauth_verifier from browser: ')
+
+        # Log the verifier
+        self.logger.debug('Verifier: %s', verifier)
+
         # Create a new session
         session_request = OAuth1Session(
             consumer_key=self.consumer_key,
@@ -248,17 +256,22 @@ class REST(object):
             access_token=self.request_token,
             access_token_secret=self.request_secret
         )
+
         # Perform a GET request with the appropriate keys and tokens
-        r = session_request.get(self.access_token_url,
-                                verify=False,
-                                params={
-                                    'oauth_verifier': verifier
-                                })
+        r = session_request.get(
+            self.access_token_url,
+            verify=False,
+            params={
+                'oauth_verifier': verifier
+            }
+        )
+
         # If the status code is '200' (OK), proceed
         if r.status_code == 200:
             # Save the JSON-decoded token secret and token
             self.access_token = r.json()['oauth_token']
             self.access_secret = r.json()['oauth_token_secret']
+
             # Write the token and secret to file
             self.write_token(
                 'access_token', self.access_token, self.access_secret
@@ -268,6 +281,8 @@ class REST(object):
         """
         Use selenium to authorize the user
         """
+
+        chromedriver_autoinstaller.install()
 
         # Setup chrome options
         chrome_options = Options()
@@ -287,9 +302,12 @@ class REST(object):
                 By.CLASS_NAME, "cc-btn.cc-dismiss"
             )
             cookie_dismiss.click()
-        except (selenium.common.exceptions.ElementNotInteractableException,
-                selenium.common.exceptions.NoSuchElementException,
-                selenium.common.exceptions.InvalidElementStateException):
+        # If the cookie consent popup is not present, continue
+        except (
+            selenium.common.exceptions.ElementNotInteractableException,
+            selenium.common.exceptions.NoSuchElementException,
+            selenium.common.exceptions.InvalidElementStateException
+        ):
             pass
 
         # Find and fill inputs
@@ -311,21 +329,23 @@ class REST(object):
         ).get_attribute("innerHTML")
         verifier = code.split()[2]
         browser.quit()
-        print("Selenium Authorization Successful")
+        self.logger.info("Selenium Authorization Successful")
         return verifier
 
     def get_request_token(self):
         """
         Obtain a request token
         """
-        print('Obtaining request token')
+        self.logger.info('Obtaining request token')
         try:
             os.remove(os.path.join(self.file_path, 'request_token'))
         except FileNotFoundError:
             pass
         # Create a new session
-        session = OAuth1Session(consumer_key=self.consumer_key,
-                                consumer_secret=self.consumer_secret)
+        session = OAuth1Session(
+            consumer_key=self.consumer_key,
+            consumer_secret=self.consumer_secret
+        )
         # Use the test URL in the GET request
         r = session.request(
             method='GET',
@@ -354,7 +374,7 @@ class REST(object):
             os.remove(os.path.join(self.file_path, 'session_token'))
         except FileNotFoundError:
             pass
-        
+
         # Create a new session
         session_request = OAuth1Session(
             self.consumer_key,
@@ -362,43 +382,47 @@ class REST(object):
             access_token=self.access_token,
             access_token_secret=self.access_secret
         )
-        
+
         # Perform a GET request with the appropriate keys and tokens
-        r = session_request.get(self.session_token_url,
-                                verify=False)
-        
+        r = session_request.get(
+            self.session_token_url,
+            verify=False,
+            params={},
+        )
+
         # Print the local timestamp
         local_timestamp = int(time.time())
-        print(f"Local timestamp: {local_timestamp}")
-        
+        self.logger.debug('Local timestamp: %s', local_timestamp)
+
         # Print the response headers to check for server timestamp
-        print(f"Response headers: {r.headers}")
+        self.logger.debug('Response headers: %s', r.headers)
 
         # If the server returns the timestamp in the response body, print it
-        print(f"Response body: {r.text}")
-        
+        self.logger.debug('Response body: %s', r.text)
+
         # Extract the server timestamp from the response headers
         server_date_str = r.headers.get('Date')
-        print('Sever date string', server_date_str)
-        
+
         if server_date_str:
-            print(f"Server date string: {server_date_str}")
-            
+            self.logger.debug('Server date string: %s', server_date_str)
+
             # Convert the server date string to a timestamp
             server_date = parsedate_to_datetime(server_date_str)
             server_timestamp = int(server_date.timestamp())
-            print(f"Server timestamp: {server_timestamp}")
+            self.logger.debug('Server timestamp: %s', server_timestamp)
 
             # Check if the timestamps are more than 600 seconds apart
             if abs(server_timestamp - local_timestamp) > 600:
-                print(
+                self.logger.warning(
                     "Timestamps are more than 600 seconds apart. "
                     "Adjusting request timestamp."
                 )
 
                 # Adjust the local time to match the server time
                 adjusted_timestamp = server_timestamp
-                print(f"Adjusted local timestamp: {adjusted_timestamp}")
+                self.logger.info(
+                    'Adjusted local timestamp: %s', adjusted_timestamp
+                )
 
                 # Set the system time to the server time
                 os.system(f'sudo date -s "@{server_timestamp}"')
@@ -410,24 +434,32 @@ class REST(object):
                     access_token=self.access_token,
                     access_token_secret=self.access_secret
                 )
-                r = session_request.get(self.session_token_url, verify=False)
-                print(f"Second request response headers: {r.headers}")
-                print(f"Second request response body: {r.text}")
-            
+                r = session_request.get(
+                    self.session_token_url,
+                    verify=False,
+                    params={},
+                )
+                self.logger.debug(
+                    'Second request response headers: %s', r.headers
+                )
+                self.logger.debug(
+                    'Second request response body: %s', r.text
+                )
+
         # If the status code is '200' (OK), proceed
         if r.status_code == 200:
             # Save the JSON-decoded token secret and token
             self.session_token = r.json()['oauth_token']
             self.session_secret = r.json()['oauth_token_secret']
-            
+
             # Write the token and secret to file
             self.write_token(
                 'session_token', self.session_token, self.session_secret
             )
         # Any other status than 200 is considered a failure
         else:
-            print('Failed:')
-            print(r.json()['message'])
+            self.logger.warning('Failed:')
+            self.logger.warning(r.json()['message'])
             if 'Invalid access token.  Generate new access token' in str(
                     r.json()['message']) and not attempt:
                 self.overwrite_access_token()
@@ -465,7 +497,7 @@ class REST(object):
         # Only try to extract the strings if the file exists
         if os.path.isfile(session_file):
             # Create a list to store the data from the file
-            session_list = list()
+            session_list = []
             with open(session_file, 'r', encoding='utf-8') as session_token:
                 for line in session_token:
                     # Split the description e.g. secret= from the line
@@ -490,18 +522,25 @@ class REST(object):
         # Use the test URL in the GET request
         r = session.get(
             self.test_rest_url,
-            verify=False
+            verify=False,
+            params={},
         )
-        if r.status_code == 200 or r.status_code == 201:
-            if re.search('json', r.headers['content-type'], flags=0):
-                decoded = r.json()
-            else:
-                decoded = r.text
-            # Extract the URLs from the returned data
-            self.loci = decoded['loci']
-            self.profile = decoded['schemes']
-            print('loci', self.loci)
-            print('profile', self.profile)
+
+        # If the status code is '200' (OK), or '201' (Created), proceed
+        if r.status_code not in (200, 201):
+            return
+
+        # If the content type is JSON, decode it
+        if re.search('json', r.headers['content-type'], flags=0):
+            decoded = r.json()
+        else:
+            decoded = r.text
+
+        # Extract the URLs from the returned data
+        self.loci = decoded['loci']
+        self.profile = decoded['schemes']
+        self.logger.debug('loci %s', self.loci)
+        self.logger.debug('profile %s', self.profile)
 
     def download_profile(self):
         """
@@ -510,6 +549,7 @@ class REST(object):
         # Set the name of the profile file
         profile_file = os.path.join(self.output_path, 'profile.txt')
         size = 0
+
         # Ensure that the file exists, and that it is not too small; likely
         # indicating a failed download
         try:
@@ -517,32 +557,40 @@ class REST(object):
             size = stats.st_size
         except FileNotFoundError:
             pass
+
         # Only download the profile if the file doesn't exist, or is likely
         # truncated
-        if not os.path.isfile(profile_file) or size <= 100:
-            # Create a new session
-            session = OAuth1Session(
-                self.consumer_key,
-                self.consumer_secret,
-                access_token=self.session_token,
-                access_token_secret=self.session_secret
+        if os.path.isfile(profile_file) or size >= 100:
+            return
+
+        # Create a new session
+        session = OAuth1Session(
+            self.consumer_key,
+            self.consumer_secret,
+            access_token=self.session_token,
+            access_token_secret=self.session_secret
+        )
+
+        # The profile file is called profiles_csv on the server.
+        r = session.get(
+            self.profile + '/1/profiles_csv',
+            verify=False,
+            params={},
             )
-            # The profile file is called profiles_csv on the server.
-            # Updated the URL appropriately
-            r = session.get(
-                self.profile + '/1/profiles_csv',
-                verify=False
-                )
-            # On a successful GET request, parse the returned data
-            # appropriately
-            if r.status_code == 200 or r.status_code == 201:
-                if re.search('json', r.headers['content-type'], flags=0):
-                    decoded = r.json()
-                else:
-                    decoded = r.text
-                # Write the profile file to disk
-                with open(profile_file, 'w', encoding='utf-8') as profile:
-                    profile.write(decoded)
+
+        # On a successful GET request, parse the returned data appropriately
+        if r.status_code not in (200, 201):
+            return
+
+        # If the content type is JSON, decode it
+        if re.search('json', r.headers['content-type'], flags=0):
+            decoded = r.json()
+        else:
+            decoded = r.text
+
+        # Write the profile file to disk
+        with open(profile_file, 'w', encoding='utf-8') as profile:
+            profile.write(decoded)
 
     def find_loci(self):
         """
@@ -554,19 +602,26 @@ class REST(object):
             access_token=self.session_token,
             access_token_secret=self.session_secret
         )
+
         # Use the URL for all loci determined above
-        r = session.get(self.loci,
-                        verify=False)
-        if r.status_code == 200 or r.status_code == 201:
-            if re.search('json', r.headers['content-type'], flags=0):
-                decoded = r.json()
-            else:
-                decoded = r.text
-            # Extract all the URLs in the decoded dictionary under the key
-            # 'loci'
-            for locus in decoded['loci']:
-                # Add each URL to the list
-                self.loci_url.append(locus)
+        r = session.get(
+            self.loci,
+            verify=False,
+            params={},
+        )
+        if r.status_code not in (200, 201):
+            return
+
+        # If the content type is JSON, decode it
+        if re.search('json', r.headers['content-type'], flags=0):
+            decoded = r.json()
+        else:
+            decoded = r.text
+
+        # Extract all the URLs in the decoded dictionary under the key 'loci'
+        for locus in decoded['loci']:
+            # Add each URL to the list
+            self.loci_url.append(locus)
 
     def download_loci(self):
         """
@@ -599,37 +654,56 @@ class REST(object):
 
             # If the file doesn't exist, or is truncated, proceed with
             # the download
-            if not os.path.isfile(output_file) or size <= 100:
-                # Create a new session
-                session = OAuth1Session(
-                    self.consumer_key,
-                    self.consumer_secret,
-                    access_token=self.session_token,
-                    access_token_secret=self.session_secret)
+            if os.path.isfile(output_file) or size >= 100:
+                return
 
-                # The allele file on the server is called alleles_fasta.
-                # Update the URL appropriately
-                r = session.get(
-                    url + '/alleles_fasta',
-                    verify=False
-                )
+            # Create a new session
+            session = OAuth1Session(
+                self.consumer_key,
+                self.consumer_secret,
+                access_token=self.session_token,
+                access_token_secret=self.session_secret)
 
-                # Ensure that the request was successful
-                if r.status_code == 200 or r.status_code == 201:
+            # The allele file on the server is called alleles_fasta.
+            # Update the URL appropriately
+            r = session.get(
+                url + '/alleles_fasta',
+                verify=False,
+                params={},
+            )
 
-                    # If the content type is JSON, decode it
-                    if re.search('json', r.headers['content-type'], flags=0):
-                        decoded = r.json()
-                    else:
-                        decoded = r.text
+            # Ensure that the request was successful
+            if r.status_code not in (200, 201):
+                self.logger.warning('Text %s', r.text)
+                return
 
-                    # Write the allele to disk
-                    with open(output_file, 'w', encoding='utf-8') as allele:
-                        allele.write(decoded)
+            # If the content type is JSON, decode it
+            decoded = REST.decode_if_json(response=r)
 
-                    print('Downloaded ', output_file)
-                else:
-                    print('Text', r.text)
+            # Write the allele to disk
+            with open(output_file, 'w', encoding='utf-8') as allele:
+                allele.write(decoded)
+
+            self.logger.debug('Downloaded %s', output_file)
+
+    @staticmethod
+    def decode_if_json(
+        *,  # Force the use of named arguments
+        response: OAuth1Session.get
+    ) -> str:
+        """
+        Decode the response if it is JSON
+
+        :param response: The response from the GET request
+        :return: The decoded response
+        """
+        # If the content type is JSON, decode it
+        if re.search('json', response.headers['content-type'], flags=0):
+            decoded = response.json()
+        else:
+            decoded = response.text
+
+        return decoded
 
     def __init__(self, args):
         self.test_rest_url = 'https://rest.pubmlst.org/db/pubmlst_rmlst_seqdef'
@@ -648,6 +722,14 @@ class REST(object):
         self.credentials_file = os.path.join(self.file_path, 'credentials.txt')
         self.credentials_key = os.path.join(self.file_path, 'credentials.key')
         self.output_path = args.output_path
+
+        # If the logging attribute is set, use it. Otherwise, create a new
+        # logger
+        if args.logging:
+            self.logger = args.logging
+        else:
+            self.logger = logging.getLogger(__name__)
+
         self.consumer_key = str()
         self.consumer_secret = str()
         self.access_secret = str()
@@ -658,7 +740,7 @@ class REST(object):
         self.request_token = str()
         self.loci = str()
         self.profile = str()
-        self.loci_url = list()
+        self.loci_url = []
         self.threads = multiprocessing.cpu_count()
         # Limit to 3 concurrent requests
         self.semaphore = threading.Semaphore(3)

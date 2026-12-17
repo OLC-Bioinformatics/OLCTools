@@ -21,7 +21,7 @@ from olctools.database_setup import rest_auth_class
 __author__ = 'adamkoziol'
 
 
-class Get(object):
+class Get:
     """
     Class to download the most up-to-date rMLST profile and alleles
     """
@@ -79,18 +79,18 @@ class Get(object):
                 # Open each allele file
                 with open(allele_file, 'r', encoding='utf-8') as fasta:
                     # Extract the sequence record from each entry in the
-                    # multifasta
+                    # multi-FASTA
                     for record in SeqIO.parse(fasta, "fasta"):
                         # Replace and dashes in the record.id with underscores
                         record.id = record.id.replace('-', '_')
                         # Remove and dashes or 'N's from the sequence data as
                         # makeblastdb can't handle sequences with gaps
                         try:
-                            record.seq._data = record.seq._data.replace(
+                            record.seq = record.seq.replace(
                                 '-', ''
                             ).replace('N', '')
                         except TypeError:
-                            record.seq._data = record.seq._data.replace(
+                            record.seq = record.seq.replace(
                                 b'-', b''
                             ).replace(b'N', b'')
                         # Clear the name and description attributes of the
@@ -103,10 +103,25 @@ class Get(object):
     def __init__(self, args):
         self.path = os.path.join(args.path)
         os.makedirs(self.path, exist_ok=True)
-        self.logging = args.logging
         self.analysistype = 'rMLST'
         self.credentials = args.credentials
-        self.get_rmlst_helper()
+
+        # Set up logging
+        self.logging = logging.getLogger()
+
+        # Set the logging level
+        self.logging.setLevel(getattr(logging, args.logging.upper()))
+
+        # Create a formatter without milliseconds
+        formatter = logging.Formatter(
+            '%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        )
+
+        # Add the formatter to the logger
+        for handler in self.logging.handlers:
+            handler.setFormatter(formatter)
+        logging.debug('rMLST profile and alleles download started')
 
 
 if __name__ == '__main__':
@@ -123,8 +138,16 @@ if __name__ == '__main__':
         required=True,
         help='Specify directory storing rMLST credentials'
     )
+    parser.add_argument(
+        '--logging',
+        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
+        default='INFO',
+        help='Set the logging verbosity level'
+    )
+
     # Get the arguments into an object
     arguments = parser.parse_args()
-    arguments.logging = logging
+
     # Run the script
-    Get(arguments)
+    rmlst_object = Get(arguments)
+    rmlst_object.get_rmlst_helper()

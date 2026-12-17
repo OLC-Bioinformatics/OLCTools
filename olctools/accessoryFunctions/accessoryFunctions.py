@@ -18,7 +18,11 @@ import subprocess
 from subprocess import Popen, PIPE, STDOUT
 import sys
 import time
-from typing import List
+from typing import (
+    List,
+    Tuple,
+    Union
+)
 
 # Third-party imports
 from Bio.SeqRecord import SeqRecord
@@ -257,15 +261,39 @@ def clear_logfile(logfile):
         pass
 
 
-def run_subprocess(command):
+def run_subprocess(
+    command: Union[str, list],
+    check: bool = False,
+    cwd: str = None
+) -> Tuple[str, str]:
     """
-    command is the command to run, as a string.
-    runs a subprocess, returns stdout and stderr from the subprocess as strings
+    Execute a command string through a shell or a command list directly.
+
+    Return stdout and stderr as UTF-8 strings. If ``check`` is true, raise
+    RuntimeError when the command exits unsuccessfully.
     """
-    x = Popen(command, shell=True, stdout=PIPE, stderr=PIPE)
-    out, err = x.communicate()
-    out = out.decode('utf-8')
-    err = err.decode('utf-8')
+    if isinstance(command, list):
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd
+        )
+    else:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            shell=True
+        )
+    out, err = proc.communicate()
+    out, err = out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace')
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f'Command failed ({proc.returncode}): '
+            f'{command}\nSTDOUT:\n{out}\nSTDERR:\n{err}'
+        )
     return out, err
 
 

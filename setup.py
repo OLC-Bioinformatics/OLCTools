@@ -7,4 +7,14 @@ setup(
     packages=find_packages(),
     include_package_data=True,
     url="https://github.com/OLC-Bioinformatics/OLCTools",
+    extras_require={
+        "database-setup": [
+            "bakta>=1.8",
+            "gtdbtk>=2.4",
+            "chromedriver-autoinstaller",
+            "cryptography",
+            "rauth",
+            "selenium",
+        ],
+    },
 )

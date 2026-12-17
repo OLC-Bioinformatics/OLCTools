@@ -12,6 +12,16 @@ NOTES:
 - Any other parameters you want to change for Mash are also possible to change, using the same parameter='argument' format.
 - Wrappers can also have the command string returned. To do this, add the argument `returncmd=True`. This will cause the command string to be returned as the third return value.
 
+## COWBAT RefSeq taxonomy reference
+
+The shared Teacup and COWBAT database installer uses the
+[RefSeq bacterial Mash database v237](https://www.frdr-dfdr.ca/repo/dataset/0b33a364-0abe-4d2d-bdf2-4f2857b88ced).
+It installs the Mash sketch as `mash/RefSeqSketchesDefaults.msh` and converts
+the accompanying `assembly_report.txt` into the legacy
+`mash/assembly_summary_refseq.txt` lookup format used by the taxonomy parser.
+The installer verifies the published SHA-256 checksums before accepting either
+download and refreshes older or unverified copies.
+
 The following wrappers for Mash have been written:
 
 ### Mash Sketch

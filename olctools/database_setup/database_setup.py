@@ -6,15 +6,21 @@ Sets up the required databases for the COWBAT pipeline
 
 # Standard imports
 from argparse import ArgumentParser
+import csv
 from datetime import datetime
 from glob import glob
 import gzip
+import hashlib
+import importlib.util
+import json
 import logging
 import os
+import re
+import shlex
 import shutil
 import ssl
-from subprocess import call
 import tarfile
+import tempfile
 from typing import (
     Any,
     Optional
@@ -28,9 +34,85 @@ from olctools.accessoryFunctions.accessoryFunctions import (
     run_subprocess,
 )
 from olctools.accessoryFunctions.metadata import CustomBox
-from olctools.database_setup import get_mlst, get_rmlst
+from olctools.database_setup import get_mlst
 
 __author__ = 'adamkoziol'
+
+STEC_FASTA_URL = (
+    'https://raw.githubusercontent.com/OLC-Bioinformatics/PoreSippR-GUI/'
+    '121cdb065f46f71dc4e39ff6da98ce2f6c414915/PoreSippRDB_240509.fasta'
+)
+FRDR_MASH_DATABASE_URL = (
+    'https://www.frdr-dfdr.ca/repo/files/1/published/publication_1911/'
+    'submitted_data/RefSeq_bacteria_v237.msh'
+)
+FRDR_MASH_DATABASE_SHA256 = (
+    'a7574577cc6874ae69c47fbfc820a7d1a9aaccd719723e7fa1f17e044489d47d'
+)
+FRDR_MASH_REPORT_URL = (
+    'https://www.frdr-dfdr.ca/repo/files/1/published/publication_1911/'
+    'submitted_data/assembly_report.txt'
+)
+FRDR_MASH_REPORT_SHA256 = (
+    '493527dc1271a7307c8d3bfa10a121c254fa4313d54b67d14e3eaa7491f9ea8e'
+)
+BAKTA_DB_SCHEMA_VERSION = 6
+BAKTA_DB_IMAGE = (
+    'oschwengers/bakta@sha256:'
+    'cce1ab4c9f4eb1905f49f74ff15d4fa279af0c8db5c9956a49072d08dc635a61'
+)
+BAKTA_DB_REQUIRED_FILES = (
+    'antifam.h3f',
+    'antifam.h3i',
+    'antifam.h3m',
+    'antifam.h3p',
+    'bakta.db',
+    'expert-protein-sequences.dmnd',
+    'ncRNA-genes.i1f',
+    'ncRNA-genes.i1i',
+    'ncRNA-genes.i1m',
+    'ncRNA-genes.i1p',
+    'ncRNA-regions.i1f',
+    'ncRNA-regions.i1i',
+    'ncRNA-regions.i1m',
+    'ncRNA-regions.i1p',
+    'oric.fna',
+    'orit.fna',
+    'pfam.h3f',
+    'pfam.h3i',
+    'pfam.h3m',
+    'pfam.h3p',
+    'rfam-go.tsv',
+    'rRNA.i1f',
+    'rRNA.i1i',
+    'rRNA.i1m',
+    'rRNA.i1p',
+    'sorf.dmnd',
+    'psc.dmnd',
+)
+BAKTA_DB_AMRFINDER_REQUIRED_FILES = (
+    'AMR.LIB.h3f',
+    'AMR.LIB.h3i',
+    'AMR.LIB.h3m',
+    'AMR.LIB.h3p',
+    'AMRProt.fa.phr',
+    'AMRProt.fa.pin',
+    'AMRProt.fa.psq',
+    'database_format_version.txt',
+    'fam.tsv',
+    'taxgroup.tsv',
+    'version.txt',
+)
+GENESEEKR_FIGSHARE_FILE_ID = '70124430'
+CONFINDR_MASH_SKETCH_URL = (
+    'https://github.com/OLC-Bioinformatics/ConFindr/raw/master/'
+    'refseq_sketch/refseq.msh'
+)
+DEFAULT_CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
+KMA_INDEX_SUFFIXES = (
+    '.name', '.length.b', '.seq.b', '.comp.b'
+)
+logger = logging.getLogger(__name__)
 
 
 class DatabaseSetup:
@@ -43,16 +125,18 @@ class DatabaseSetup:
         database_path=None,
         credentials=None,
         overwrite=False,
-        enterobase=False
+        enterobase=False,
+        ca_bundle=DEFAULT_CA_BUNDLE,
     ):
         # Create class variables from arguments
-        self.database_path = self._expand_path(database_path)
+        self.database_root_path = self._expand_path(database_path)
+        self.database_path = self.database_root_path
 
         # Create the database_path if required
-        os.makedirs(self.database_path, exist_ok=True)
+        os.makedirs(self.database_root_path, exist_ok=True)
 
         # Ensure that the database path was created successfully
-        assert os.path.isdir(self.database_path)
+        assert os.path.isdir(self.database_root_path)
 
         # Set the path of the credentials file
         self.credentials = self._expand_path(
@@ -69,6 +153,7 @@ class DatabaseSetup:
 
         # Determine whether Enterobase is to be used for the downloads
         self.enterobase = enterobase
+        self.ca_bundle: str = self._expand_path(ca_bundle)
 
         # Set the MLST database names for desired genera
         self.genus_dict = {
@@ -91,60 +176,616 @@ class DatabaseSetup:
 
     def cowbat(self):
         """
-        Run all the methods to set up the COWBAT pipeline databases.
+        Backwards-compatible entry point for the full COWBAT database suite.
         """
-        logging.info('Beginning COWBAT database downloads')
-        self._run_method_if_needed(self.sipprverse_targets, 'genesippr')
-        self._run_method_if_needed(self.cowbat_targets, 'coregenome')
-        self._run_method_if_needed(self.confindr_targets, 'ConFindr')
-        self._run_method_if_needed(self.rmlst, 'rMLST', self.credentials)
-        self._run_method_if_needed(self.mash, 'mash')
+        self.install(analysis_type='cowbat')
+
+    def install(
+        self,
+        analysis_type: str,
+        geneseekr_source: Optional[str] = None,
+    ) -> None:
+        """Install the reference databases used by Teacup or COWBAT.
+
+        ``geneseekr_source`` may point to a locally curated ``GeneSeekr``
+        directory, overriding the published Figshare archive.
+        """
+        analysis_type = analysis_type.casefold()
+        if analysis_type not in {'teacup', 'cowbat'}:
+            raise ValueError(
+                "analysis_type must be either 'teacup' or 'cowbat'"
+            )
+        version = datetime.now().strftime('%y%m%d')
+        self.database_path = os.path.join(
+            self.database_root_path,
+            f'{analysis_type}-{version}',
+        )
+        os.makedirs(self.database_path, exist_ok=True)
+        self._validate_credentials()
+        if geneseekr_source:
+            self._install_geneseekr_source(source=geneseekr_source)
+        elif self.overwrite or not self._has_geneseekr_targets():
+            self.geneseekr_targets(database_path=self.database_path)
+        self._validate_geneseekr_database()
+
+        logger.info('Installing %s databases', analysis_type)
+        self._run_method_if_needed(
+            self.sipprverse_targets,
+            '.sipprverse_targets.complete',
+        )
+        stec_fasta = os.path.join(
+            self.database_path,
+            'shiga_toxin',
+            'PoreSippRDB_240509.fasta',
+        )
+        if self.overwrite or not self._is_valid_fasta(path=stec_fasta):
+            self.shiga_toxin_targets(database_path=self.database_path)
+        self._run_method_if_needed(
+            self.confindr_targets,
+            'ConFindr',
+            'ConFindr',
+        )
+        self._run_method_if_needed(
+            self.rmlst,
+            'rMLST',
+            self.credentials,
+        )
+        self._run_method_if_needed(
+            self.bakta_database,
+            'bakta',
+            self.ca_bundle,
+        )
+        self.mash(self.database_path)
         self._run_method_if_needed(self._mlst_wrapper, 'MLST')
-        self._run_method_if_needed(self.univec, 'univec')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'resfinder')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'virulence')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'serosippr')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'pointfinder')
+
+        if analysis_type == 'cowbat':
+            self._run_method_if_needed(
+                self.gtdbtk_database,
+                'gtdbtk',
+                self.ca_bundle,
+            )
+            for database in ('resfinder', 'virulence'):
+                self._run_method_if_needed(
+                    self._cge_db_downloader_wrapper,
+                    database,
+                    database,
+                )
+
+        logger.warning(
+            'Tool-managed reference databases are not downloaded by this '
+            'script: MetaPhlAn, MOB-suite, PHASTEST, SISTR, and ECtyper. '
+            'Provision these with their respective tools before running the '
+            'corresponding analyses.'
+        )
         self.download_date()
+        logger.info('Database suite installed at %s', self.database_path)
+
+    def _validate_credentials(self) -> None:
+        """Validate the PubMLST/ConFindr credential file before downloads."""
+        if not self.credentials:
+            raise ValueError(
+                'A credentials directory containing secret.txt is required '
+                'for rMLST and ConFindr database setup.'
+            )
+        secret_file = os.path.join(self.credentials, 'secret.txt')
+        if not os.path.isfile(secret_file):
+            raise FileNotFoundError(
+                f'Required credentials file does not exist: {secret_file}'
+            )
+        required_modules = (
+            'chromedriver_autoinstaller',
+            'cryptography',
+            'rauth',
+            'selenium',
+        )
+        missing_modules = [
+            module
+            for module in required_modules
+            if importlib.util.find_spec(module) is None
+        ]
+        if missing_modules:
+            raise RuntimeError(
+                'rMLST authentication dependencies are missing: '
+                f'{", ".join(missing_modules)}. Install them with '
+                "'pip install OLCTools[database-setup]' before running "
+                'the database installer.'
+            )
+
+    def _install_geneseekr_source(self, *, source: str) -> None:
+        """Copy a user-provided curated GeneSeekr tree into the DB root."""
+        source_path = self._expand_path(source)
+        if not os.path.isdir(source_path):
+            raise FileNotFoundError(
+                f'GeneSeekr source directory does not exist: {source_path}'
+            )
+        target_path = os.path.join(self.database_path, 'GeneSeekr')
+        if os.path.realpath(source_path) == os.path.realpath(target_path):
+            return
+        shutil.copytree(source_path, target_path, dirs_exist_ok=True)
+
+    def _validate_geneseekr_database(self) -> None:
+        """Require at least one genus-specific target FASTA for GeneSeekr."""
+        if not self._has_geneseekr_targets():
+            raise FileNotFoundError(
+                'GeneSeekr target FASTAs are missing after the Figshare '
+                'download. Verify the archive contents or supply '
+                '--geneseekr-source with a curated GeneSeekr/<Genus> FASTA '
+                'tree.'
+            )
+
+    def _has_geneseekr_targets(self) -> bool:
+        """Return whether a genus directory contains a target FASTA."""
+        target_path = os.path.join(self.database_path, 'GeneSeekr')
+        fasta_patterns = ('*.fa', '*.fas', '*.fasta', '*.fna', '*.fsa', '*.tfa')
+        target_fastas = [
+            fasta
+            for pattern in fasta_patterns
+            for fasta in glob(os.path.join(target_path, '*', pattern))
+        ]
+        return any(
+            self._is_valid_fasta(path=fasta)
+            for fasta in target_fastas
+        )
+
+    def geneseekr_targets(self, *, database_path: str) -> None:
+        """Download and extract the published GeneSeekr target archive."""
+        self.custom_databases(
+            database_path=database_path,
+            database_name='GeneSeekr',
+            download_id=GENESEEKR_FIGSHARE_FILE_ID,
+            compression='tar.gz',
+            complete=True,
+        )
+
+    @staticmethod
+    def _is_valid_fasta(*, path: str) -> bool:
+        """Return whether a non-empty FASTA with at least one header exists."""
+        try:
+            if os.path.getsize(path) <= 100:
+                return False
+            with open(path, 'r', encoding='utf-8') as fasta:
+                return any(line.startswith('>') for line in fasta)
+        except (OSError, UnicodeError):
+            return False
+
+    @staticmethod
+    def _is_nonempty_file(path: str) -> bool:
+        """Return whether a path is a non-empty regular file."""
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    @classmethod
+    def _has_kma_index(cls, prefix: str) -> bool:
+        """Return whether all required KMA index components are present."""
+        return all(
+            cls._is_nonempty_file(f'{prefix}{suffix}')
+            for suffix in KMA_INDEX_SUFFIXES
+        )
+
+    @classmethod
+    def _directory_has_nonempty_files(
+        cls,
+        directory: str,
+        *,
+        ignored_files: tuple[str, ...] = (),
+    ) -> bool:
+        """Return whether a directory tree contains a non-empty data file."""
+        if not os.path.isdir(directory):
+            return False
+        for root, _, filenames in os.walk(directory):
+            for filename in filenames:
+                if filename not in ignored_files and cls._is_nonempty_file(
+                    os.path.join(root, filename)
+                ):
+                    return True
+        return False
+
+    def shiga_toxin_targets(self, *, database_path: str) -> None:
+        """Download the pinned PoreSippR Shiga toxin operon FASTA."""
+        output_directory = os.path.join(database_path, 'shiga_toxin')
+        output_path = os.path.join(
+            output_directory,
+            'PoreSippRDB_240509.fasta',
+        )
+        temporary_path = output_path + '.download'
+        os.makedirs(output_directory, exist_ok=True)
+
+        try:
+            with urllib.request.urlopen(
+                STEC_FASTA_URL,
+                context=self.context,
+                timeout=60,
+            ) as response:
+                with open(temporary_path, 'wb') as output_file:
+                    shutil.copyfileobj(response, output_file)
+            if not DatabaseSetup._is_valid_fasta(path=temporary_path):
+                raise RuntimeError(
+                    'The PoreSippR Shiga toxin FASTA download is invalid.'
+                )
+            os.replace(temporary_path, output_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     def _run_method_if_needed(self, method, folder, *args):
         """
-        Run the provided method if the folder does not exist or overwrite is
-        True.
+        Run the provided method if the database payload is incomplete or
+        overwrite is True.
         """
-        if self.overwrite or not os.path.isdir(
-                os.path.join(self.database_path, folder)):
+        if self.overwrite or not self._database_is_complete(folder):
+            logger.info('%s is missing or incomplete; running setup', folder)
+            if folder == 'rMLST':
+                marker_path = os.path.join(
+                    self.database_path, 'rMLST', 'complete'
+                )
+                source_profile = os.path.join(
+                    self.database_path, 'rMLST', 'profile.txt'
+                )
+                source_fasta = os.path.join(
+                    self.database_path, 'rMLST', 'rMLST_combined.fasta'
+                )
+                source_is_complete = (
+                    self._is_nonempty_file(source_profile)
+                    and os.path.getsize(source_profile) > 100
+                    and self._is_valid_fasta(path=source_fasta)
+                )
+                if os.path.isfile(marker_path) and not source_is_complete:
+                    os.remove(marker_path)
             method(self.database_path, *args)
+        else:
+            logger.info('%s is complete; skipping setup', folder)
+
+    def _database_is_complete(self, folder: str) -> bool:
+        """Validate a component's completion marker and expected payload."""
+        path = os.path.join(self.database_path, folder)
+        if folder.startswith('.') and folder.endswith('.complete'):
+            if not os.path.isfile(path):
+                return False
+            if folder == '.sipprverse_targets.complete':
+                return all(
+                    self._directory_has_nonempty_files(
+                        os.path.join(self.database_path, database)
+                    )
+                    for database in ('sixteens_full', 'GDCS')
+                )
+            return True
+
+        if folder == 'ConFindr':
+            return (
+                self._is_nonempty_file(
+                    os.path.join(path, 'refseq.msh')
+                )
+                and all(
+                    self._is_valid_fasta(
+                        path=os.path.join(
+                            path, f'{genus}_db_cgderived.fasta'
+                        )
+                    )
+                    for genus in ('Escherichia', 'Salmonella', 'Listeria')
+                )
+            )
+
+        if folder == 'rMLST':
+            profile_paths = (
+                os.path.join(path, 'profile.txt'),
+                os.path.join(self.database_path, 'rmlst', 'profile.txt'),
+            )
+            kma_prefix = os.path.join(
+                self.database_path, 'rmlst', 'rmlst'
+            )
+            return (
+                os.path.isfile(os.path.join(path, 'complete'))
+                and all(
+                    self._is_nonempty_file(profile_path)
+                    and os.path.getsize(profile_path) > 100
+                    for profile_path in profile_paths
+                )
+                and self._has_kma_index(kma_prefix)
+            )
+
+        if folder == 'bakta':
+            return self._is_valid_bakta_database(
+                os.path.join(path, 'db')
+            )
+
+        if folder == 'gtdbtk':
+            return self._is_valid_gtdbtk_database(
+                os.path.join(path, 'release_data')
+            )
+
+        if folder == 'MLST':
+            genera = (
+                'Escherichia', 'Salmonella', 'Yersinia', 'Campylobacter',
+                'Cronobacter', 'Listeria', 'Bacillus', 'Staphylococcus',
+                'Vibrio',
+            )
+            return all(
+                os.path.isfile(os.path.join(path, genus, 'complete'))
+                and self._directory_has_nonempty_files(
+                    os.path.join(path, genus),
+                    ignored_files=('complete',),
+                )
+                for genus in genera
+            )
+
+        if folder in {'resfinder', 'virulence'}:
+            return self._is_valid_fasta(
+                path=os.path.join(path, 'combinedtargets.fasta')
+            )
+
+        return self._directory_has_nonempty_files(path)
+
+    @classmethod
+    def _is_valid_bakta_database(cls, database_path: str) -> bool:
+        """Validate Bakta metadata, schema, and required full DB payload."""
+        try:
+            with open(
+                os.path.join(database_path, 'version.json'),
+                encoding='utf-8',
+            ) as version_file:
+                database_info = json.load(version_file)
+        except (ImportError, OSError, ValueError):
+            return False
+
+        if not isinstance(database_info, dict):
+            return False
+        try:
+            major = int(database_info['major'])
+            minor = int(database_info['minor'])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (
+            major != BAKTA_DB_SCHEMA_VERSION
+            or minor < 0
+            or not database_info.get('date')
+            or database_info.get('type') != 'full'
+        ):
+            return False
+
+        if not all(
+            cls._is_nonempty_file(os.path.join(database_path, filename))
+            for filename in BAKTA_DB_REQUIRED_FILES
+        ):
+            return False
+
+        dependencies = database_info.get('dependencies')
+        if not isinstance(dependencies, list):
+            return False
+        amrfinder_release = next(
+            (
+                dependency.get('release')
+                for dependency in dependencies
+                if isinstance(dependency, dict)
+                and dependency.get('name') == 'AMRFinderPlus'
+            ),
+            None,
+        )
+        if not isinstance(amrfinder_release, str) or not amrfinder_release:
+            return False
+
+        amrfinder_root = os.path.realpath(
+            os.path.join(database_path, 'amrfinderplus-db')
+        )
+        amrfinder_database = os.path.realpath(
+            os.path.join(amrfinder_root, 'latest')
+        )
+        if (
+            os.path.dirname(amrfinder_database) != amrfinder_root
+            or os.path.basename(amrfinder_database) != amrfinder_release
+            or not all(
+                cls._is_nonempty_file(
+                    os.path.join(amrfinder_database, filename)
+                )
+                for filename in BAKTA_DB_AMRFINDER_REQUIRED_FILES
+            )
+        ):
+            return False
+
+        try:
+            with open(
+                os.path.join(amrfinder_database, 'version.txt'),
+                encoding='utf-8',
+            ) as version_file:
+                return version_file.read().strip() == amrfinder_release
+        except OSError:
+            return False
+
+    def bakta_database(
+        self,
+        database_path: str,
+        ca_bundle: str = DEFAULT_CA_BUNDLE,
+    ) -> None:
+        """Download and validate the full Bakta database."""
+        ca_bundle = self._expand_path(ca_bundle)
+        if not os.path.isfile(ca_bundle) or not os.access(ca_bundle, os.R_OK):
+            raise FileNotFoundError(
+                f'CA bundle is missing or unreadable: {ca_bundle}'
+            )
+
+        docker_executable = shutil.which('docker')
+        if not docker_executable:
+            raise RuntimeError(
+                'Docker is required to download the Bakta database with the '
+                'same pinned runtime image used by COWBAT.'
+            )
+
+        output_path = os.path.join(database_path, 'bakta')
+        os.makedirs(output_path, exist_ok=True)
+        if not os.access(output_path, os.W_OK | os.X_OK):
+            raise PermissionError(
+                f'Bakta database output directory is not writable: '
+                f'{output_path}'
+            )
+
+        with tempfile.TemporaryDirectory(
+            prefix='.bakta-download-',
+            dir=output_path,
+        ) as staging_path:
+            command = shlex.join([
+                docker_executable,
+                'run',
+                '--rm',
+                '-v', f'{staging_path}:/db',
+                '-v', f'{ca_bundle}:/etc/ssl/certs/ca-certificates.crt:ro',
+                '-e',
+                'REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt',
+                '--entrypoint',
+                '/bin/bash',
+                BAKTA_DB_IMAGE,
+                '-c',
+                'bakta_db download --type full --output /db',
+            ])
+            stdout, stderr = run_subprocess(command)
+            downloader_output = '\n'.join((stdout or '', stderr or ''))
+            if 'AMRFinderPlus failed!' in downloader_output:
+                logger.warning(
+                    'The Bakta archive was downloaded, but its optional '
+                    'AMRFinderPlus update failed. Checking the bundled '
+                    'database release before promotion.'
+                )
+
+            staged_database_dir = os.path.join(staging_path, 'db')
+            if not self._is_valid_bakta_database(staged_database_dir):
+                raise RuntimeError(
+                    'Bakta database download completed, but the database is '
+                    'incomplete or incompatible: '
+                    f'{staged_database_dir}'
+                )
+
+            database_dir = os.path.join(output_path, 'db')
+            backup_path = ''
+            if os.path.lexists(database_dir):
+                try:
+                    with open(
+                        os.path.join(database_dir, 'version.json'),
+                        encoding='utf-8',
+                    ) as version_file:
+                        previous_version = json.load(version_file)
+                    backup_name = (
+                        f'db-v{int(previous_version["major"])}.'
+                        f'{int(previous_version["minor"])}'
+                    )
+                except (OSError, KeyError, TypeError, ValueError):
+                    backup_name = f'db-backup-{datetime.now():%y%m%d%H%M%S}'
+                backup_path = os.path.join(output_path, backup_name)
+                if os.path.lexists(backup_path):
+                    backup_path = (
+                        f'{backup_path}-{datetime.now():%y%m%d%H%M%S}'
+                    )
+                os.replace(database_dir, backup_path)
+
+            try:
+                os.replace(staged_database_dir, database_dir)
+            except OSError:
+                if backup_path and not os.path.lexists(database_dir):
+                    os.replace(backup_path, database_dir)
+                raise
+
+    @classmethod
+    def _is_valid_gtdbtk_database(cls, database_path: str) -> bool:
+        """Validate GTDB-Tk release metadata and core reference payload."""
+        metadata_path = os.path.join(
+            database_path, 'metadata', 'metadata.txt'
+        )
+        if not cls._is_nonempty_file(metadata_path):
+            return False
+        try:
+            with open(metadata_path, encoding='utf-8') as metadata_file:
+                metadata = metadata_file.read()
+        except OSError:
+            return False
+        if not re.search(r'(?m)^VERSION_DATA=r\d+$', metadata):
+            return False
+
+        required_files = (
+            'radii/gtdb_radii.tsv',
+            'taxonomy/gtdb_taxonomy.tsv',
+        )
+        return (
+            all(
+                cls._is_nonempty_file(os.path.join(database_path, filename))
+                for filename in required_files
+            )
+            and cls._directory_has_nonempty_files(
+                os.path.join(database_path, 'msa')
+            )
+            and cls._directory_has_nonempty_files(
+                os.path.join(database_path, 'mrca_red')
+            )
+        )
+
+    def gtdbtk_database(
+        self,
+        database_path: str,
+        ca_bundle: str = DEFAULT_CA_BUNDLE,
+    ) -> None:
+        """Download and validate GTDB-Tk data in the suite database tree."""
+        ca_bundle = self._expand_path(ca_bundle)
+        if not os.path.isfile(ca_bundle) or not os.access(ca_bundle, os.R_OK):
+            raise FileNotFoundError(
+                f'CA bundle is missing or unreadable: {ca_bundle}'
+            )
+
+        executable = shutil.which('download-db.sh')
+        if not executable:
+            raise RuntimeError(
+                'GTDB-Tk download-db.sh is not installed. Run the database '
+                'installer in an environment that provides GTDB-Tk.'
+            )
+
+        output_path = os.path.join(
+            database_path, 'gtdbtk', 'release_data'
+        )
+        os.makedirs(output_path, exist_ok=True)
+        if self._is_valid_gtdbtk_database(output_path):
+            return
+        archive_path = os.path.join(
+            output_path, 'gtdbtk_r226_data.tar.gz'
+        )
+        if os.path.isfile(archive_path) and os.path.getsize(archive_path) == 0:
+            os.remove(archive_path)
+        if os.listdir(output_path):
+            raise RuntimeError(
+                'GTDB-Tk data directory is non-empty but incomplete; move or '
+                f'remove it before retrying the download: {output_path}'
+            )
+
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            prefix='olctools-wget-',
+            suffix='.conf',
+            delete=False,
+        ) as wget_config:
+            wget_config.write(f'ca_certificate = {ca_bundle}\n')
+            wget_config_path = wget_config.name
+        command = (
+            f'WGETRC={shlex.quote(wget_config_path)} '
+            f'{shlex.quote(executable)} {shlex.quote(output_path)}'
+        )
+        try:
+            run_subprocess(command, check=True)
+        finally:
+            os.remove(wget_config_path)
+        if not self._is_valid_gtdbtk_database(output_path):
+            raise RuntimeError(
+                'GTDB-Tk download completed, but the database is '
+                f'incomplete or invalid: {output_path}'
+            )
 
     def sipprverse_full(self):
         """
-        Run a subset of the methods for the sipprverse full database setup.
+        Backwards-compatible entry point for the Teacup database suite.
         """
-        logging.info('Beginning sipprverse full database downloads')
-        self._run_method_if_needed(self.sipprverse_targets, 'genesippr')
-        self._run_method_if_needed(self.confindr_targets, 'ConFindr')
-        self._run_method_if_needed(self.mash, 'mash')
-        self._run_method_if_needed(self.mlst, 'MLST')
-        self._run_method_if_needed(self.rmlst, 'rMLST', self.credentials)
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'resfinder')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'virulence')
-        self._run_method_if_needed(
-            self._cge_db_downloader_wrapper, 'serosippr')
+        self.install(analysis_type='teacup')
 
     def sipprverse_method(self):
         """
-        Run a reduced subset of methods for the sipprverse database setup.
+        Backwards-compatible entry point for the Teacup database suite.
         """
-        logging.info('Beginning sipprverse method database downloads')
-        self._run_method_if_needed(self.sipprverse_targets, 'genesippr')
-        self._run_method_if_needed(self.confindr_targets, 'ConFindr')
-        self._run_method_if_needed(self.mash, 'mash')
+        self.install(analysis_type='teacup')
 
     def rmlst_method(self):
         """
@@ -155,7 +796,7 @@ class DatabaseSetup:
     def sipprverse_targets(
         self,
         database_path,
-        database_name='sipprverse',
+        database_name='sipprverse_targets',
         download_id='18130808'
     ):
         """
@@ -165,26 +806,16 @@ class DatabaseSetup:
             database_path=database_path,
             database_name=database_name,
             download_id=download_id,
-            compression='gz'
+            compression='tar.gz',
+            complete=True,
+            excluded_paths=('genesippr',),
         )
 
-    def cowbat_targets(
+    def confindr_targets(
         self,
-        database_path,
-        database_name='COWBAT',
-        download_id='25319129',
+        database_path: str,
+        database_name: str = 'ConFindr',
     ):
-        """
-        Download OLC-specific COWBAT targets.
-        """
-        self.custom_databases(
-            database_path=database_path,
-            database_name=database_name,
-            download_id=download_id,
-            compression='gz'
-        )
-
-    def confindr_targets(self, database_name='ConFindr'):
         """
         Download OLC-specific ConFindr targets.
 
@@ -192,19 +823,63 @@ class DatabaseSetup:
             database_name (str): Name of the database directory to store
             ConFindr targets.
         """
-        logging.info('Downloading ConFindr databases.')
+        logger.info('Downloading ConFindr databases.')
 
         # Path to the secret file containing credentials
-        secret_file = os.path.join(self.credentials, 'secret.txt')
+        output_path = os.path.join(database_path, database_name)
+        os.makedirs(output_path, exist_ok=True)
 
-        # Construct the ConFindr database setup command
-        confindr_download = (
-            f'confindr_database_setup -s {secret_file} -o '
-            f'{os.path.join(self.database_path, database_name)}'
+        targets_complete = all(
+            self._is_valid_fasta(
+                path=os.path.join(
+                    output_path, f'{genus}_db_cgderived.fasta'
+                )
+            )
+            for genus in ('Escherichia', 'Salmonella', 'Listeria')
         )
+        if self.overwrite or not targets_complete:
+            try:
+                from confindr_src.methods import (
+                    download_cgmlst_derived_data,
+                )
+            except ImportError as error:
+                raise RuntimeError(
+                    'ConFindr is required to install its genus databases.'
+                ) from error
+            download_cgmlst_derived_data(output_folder=output_path)
+            targets_complete = all(
+                self._is_valid_fasta(
+                    path=os.path.join(
+                        output_path, f'{genus}_db_cgderived.fasta'
+                    )
+                )
+                for genus in ('Escherichia', 'Salmonella', 'Listeria')
+            )
+            if not targets_complete:
+                raise RuntimeError(
+                    'ConFindr did not produce valid genus-specific FASTAs.'
+                )
 
-        # Execute the ConFindr database setup command
-        call(confindr_download, shell=True)
+        sketch_path = os.path.join(output_path, 'refseq.msh')
+        if self._is_nonempty_file(sketch_path):
+            return
+
+        temporary_path = sketch_path + '.download'
+        try:
+            with urllib.request.urlopen(
+                CONFINDR_MASH_SKETCH_URL,
+                context=self.context,
+                timeout=60,
+            ) as response, open(temporary_path, 'wb') as output_file:
+                shutil.copyfileobj(response, output_file)
+            if not self._is_nonempty_file(temporary_path):
+                raise RuntimeError(
+                    'The ConFindr Mash sketch download was empty.'
+                )
+            os.replace(temporary_path, sketch_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     @staticmethod
     def mlst(
@@ -222,7 +897,7 @@ class DatabaseSetup:
             genera (tuple): Tuple of genera to for which MLST profiles and
                 alleles will be downloaded
         """
-        logging.info('Downloading MLST databases from PubMLST')
+        logger.info('Downloading MLST databases from PubMLST')
 
         # Iterate through each genus in the provided genera tuple
         for genus in genera:
@@ -235,21 +910,30 @@ class DatabaseSetup:
             # Path to the file indicating the download is complete
             complete_file = os.path.join(args.path, 'complete')
 
-            # Only download if the complete file does not exist
-            if not os.path.isfile(complete_file):
+            has_data = DatabaseSetup._directory_has_nonempty_files(
+                args.path,
+                ignored_files=('complete',),
+            )
+            if not os.path.isfile(complete_file) or not has_data:
+                if os.path.isfile(complete_file):
+                    os.remove(complete_file)
                 # Download the MLST profiles and alleles for the genus
                 get_mlst.main(args)
+
+                downloaded_files = [
+                    path
+                    for path in glob(os.path.join(args.path, '*'))
+                    if DatabaseSetup._is_nonempty_file(path)
+                ]
+                if not downloaded_files:
+                    raise RuntimeError(
+                        f'MLST setup produced no files for {genus}.'
+                    )
 
                 # Create the complete file and write the list of downloaded
                 # files
                 with open(complete_file, 'w', encoding='utf-8') as complete:
-                    complete.write(
-                        '\n'.join(
-                            glob(
-                                os.path.join(args.path, '*')
-                            )
-                        )
-                    )
+                    complete.write('\n'.join(downloaded_files))
 
     def enterobase_mlst(
         self,
@@ -264,7 +948,7 @@ class DatabaseSetup:
         Download the necessary up-to-date MLST profiles and alleles from
         Enterobase.
         """
-        logging.info('Downloading MLST databases from Enterobase')
+        logger.info('Downloading MLST databases from Enterobase')
         for genus in genera:
             self.enterobase_download(
                 'MLST_Achtman', databasepath, 'MLST', genus)
@@ -310,7 +994,7 @@ class DatabaseSetup:
             databasepath (str): Path to the directory to store rMLST databases.
             credentials (str): Path to the credentials file for PubMLST access.
         """
-        logging.info('Downloading rMLST database')
+        logger.info('Downloading rMLST database')
 
         # Path to the file indicating the download is complete
         complete_file = os.path.join(databasepath, 'rMLST', 'complete')
@@ -319,11 +1003,23 @@ class DatabaseSetup:
         if not os.path.isfile(complete_file):
             args = CustomBox()
             args.path = databasepath
-            args.logging = logging
+            args.logging = 'INFO'
             args.credentials = credentials
 
             # Download the rMLST profiles and alleles
-            get_rmlst.Get(args)
+            from olctools.database_setup import get_rmlst
+
+            rmlst_object = get_rmlst.Get(args)
+            rmlst_object.get_rmlst_helper()
+
+            profile_path = os.path.join(databasepath, 'rMLST', 'profile.txt')
+            if (
+                not os.path.isfile(profile_path)
+                or os.path.getsize(profile_path) <= 100
+            ):
+                raise RuntimeError(
+                    'The PubMLST rMLST profile was not downloaded correctly.'
+                )
 
             # Create the complete file and write the list of downloaded files
             with open(complete_file, 'w', encoding='utf-8') as complete:
@@ -335,83 +1031,252 @@ class DatabaseSetup:
                     )
                 )
 
+        # Current COWBAT consumers use a lowercase directory on Linux.
+        uppercase_path = os.path.join(databasepath, 'rMLST')
+        lowercase_path = os.path.join(databasepath, 'rmlst')
+        if os.path.isdir(uppercase_path):
+            shutil.copytree(
+                uppercase_path,
+                lowercase_path,
+                dirs_exist_ok=True,
+            )
+        combined_fasta = os.path.join(
+            lowercase_path, 'rMLST_combined.fasta'
+        )
+        if not DatabaseSetup._is_valid_fasta(path=combined_fasta):
+            raise RuntimeError(
+                f'The combined rMLST FASTA is missing or invalid: '
+                f'{combined_fasta}'
+            )
+
+        kma_prefix = os.path.join(lowercase_path, 'rmlst')
+        command = (
+            f'kma index -i {shlex.quote(combined_fasta)} '
+            f'-o {shlex.quote(kma_prefix)} -ME'
+        )
+        run_subprocess(command, check=True)
+        if not DatabaseSetup._has_kma_index(kma_prefix):
+            raise RuntimeError(
+                f'KMA did not create a complete rMLST index at {kma_prefix}.'
+            )
+
     def enterobase_cgmlst(
         self,
         databasepath,
         genera=(
             'Escherichia',
-            'Yersinia')):
+            'Yersinia'
+        )
+    ):
         """
         Download the necessary up-to-date cgMLST profiles and alleles from
         Enterobase.
         """
-        logging.info('Downloading cMLST databases from Enterobase')
+        logger.info('Downloading cMLST databases from Enterobase')
         for genus in genera:
             self.enterobase_download('cgMLST', databasepath, 'cgMLST', genus)
 
     def mash(self, database_path: str) -> None:
-        """
-        Download the pre-computed sketch of the RefSeq database, and compress
-        it with gzip.
+        """Install the verified RefSeq bacterial v237 Mash reference.
 
         Args:
             databasepath (str): Path to the directory to store MASH sketches.
         """
-        logging.info('Downloading pre-computed RefSeq MASH sketches')
+        logger.info('Setting up the RefSeq bacterial v237 MASH database')
 
-        # Create the MASH database folder
         database_path = self.create_database_folder(database_path, 'mash')
+        sketch_path = os.path.join(
+            database_path, 'RefSeqSketchesDefaults.msh'
+        )
+        report_path = os.path.join(database_path, 'assembly_report.txt')
 
-        # Path to the RefSeq assembly summary file
-        output_file = os.path.join(
-            database_path, 'assembly_summary_refseq.txt')
+        for output_path, source_url, checksum in (
+            (
+                sketch_path,
+                FRDR_MASH_DATABASE_URL,
+                FRDR_MASH_DATABASE_SHA256,
+            ),
+            (
+                report_path,
+                FRDR_MASH_REPORT_URL,
+                FRDR_MASH_REPORT_SHA256,
+            ),
+        ):
+            checksum_path = f'{output_path}.sha256'
+            try:
+                with open(checksum_path, encoding='utf-8') as checksum_file:
+                    installed_checksum = checksum_file.read().strip()
+            except OSError:
+                installed_checksum = ''
+            if (
+                self.overwrite
+                or not self._is_nonempty_file(output_path)
+                or installed_checksum != checksum
+            ):
+                logger.info('Downloading verified Mash reference file %s',
+                            os.path.basename(output_path))
+                self._download_verified_file(
+                    target_url=source_url,
+                    output_file=output_path,
+                    expected_sha256=checksum,
+                )
+                self._write_checksum_marker(
+                    marker_path=checksum_path,
+                    checksum=checksum,
+                )
 
-        # Download the assembly summary file if it doesn't exist
-        if not os.path.isfile(output_file):
-            self.database_download(
-                output_file,
-                'ftp://ftp.ncbi.nih.gov/genomes/ASSEMBLY_REPORTS/'
-                'assembly_summary_refseq.txt',
-                database_path)
+        summary_path = os.path.join(
+            database_path, 'assembly_summary_refseq.txt'
+        )
+        summary_checksum_path = f'{summary_path}.source.sha256'
+        try:
+            with open(
+                summary_checksum_path, encoding='utf-8'
+            ) as checksum_file:
+                converted_checksum = checksum_file.read().strip()
+        except OSError:
+            converted_checksum = ''
+        if (
+            self.overwrite
+            or not self._is_nonempty_file(summary_path)
+            or converted_checksum != FRDR_MASH_REPORT_SHA256
+        ):
+            self._convert_mash_assembly_report(
+                source_path=report_path,
+                output_path=summary_path,
+            )
+            self._write_checksum_marker(
+                marker_path=summary_checksum_path,
+                checksum=FRDR_MASH_REPORT_SHA256,
+            )
 
-        # Path to the RefSeq MASH sketches file
-        output_file = os.path.join(database_path, 'RefSeqSketchesDefaults.msh')
+    def _download_verified_file(
+        self,
+        *,
+        target_url: str,
+        output_file: str,
+        expected_sha256: str,
+    ) -> None:
+        """Stream a download to a temporary file and verify its SHA-256."""
+        temporary_path = f'{output_file}.download'
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(
+                target_url,
+                context=self.context,
+                timeout=300,
+            ) as response, open(temporary_path, 'wb') as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    output.write(chunk)
 
-        # Download the MASH sketches file if it doesn't exist
-        if not os.path.isfile(output_file):
-            self.database_download(
-                output_file,
-                'https://obj.umiacs.umd.edu/marbl_publications/mash/'
-                'refseq.genomes.k21s1000.msh',
-                database_path,
-                complete=True)
+            actual_sha256 = digest.hexdigest()
+            if actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f'SHA-256 verification failed for {target_url}: '
+                    f'expected {expected_sha256}, received {actual_sha256}.'
+                )
+            os.replace(temporary_path, output_file)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
-    def univec(self, databasepath: str) -> None:
-        """
-        Download the UniVec core database.
+    @staticmethod
+    def _write_checksum_marker(*, marker_path: str, checksum: str) -> None:
+        """Atomically record the checksum of a verified installed file."""
+        temporary_path = f'{marker_path}.download'
+        try:
+            with open(temporary_path, 'w', encoding='utf-8') as marker:
+                marker.write(f'{checksum}\n')
+            os.replace(temporary_path, marker_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
-        Args:
-            databasepath (str): Path to the directory to store the UniVec
-            database.
-        """
-        logging.info('Downloading univec database')
+    @staticmethod
+    def _convert_mash_assembly_report(
+        *,
+        source_path: str,
+        output_path: str,
+    ) -> None:
+        """Convert FRDR's assembly report to Mash's legacy lookup format."""
+        temporary_path = f'{output_path}.download'
+        required_columns = {'Assembly_Accession', 'Organism_Name'}
+        record_count = 0
+        try:
+            with open(
+                source_path, 'r', encoding='utf-8', newline=''
+            ) as source, open(
+                temporary_path, 'w', encoding='utf-8', newline=''
+            ) as output:
+                reader = csv.DictReader(source, delimiter='\t')
+                if not reader.fieldnames or not required_columns.issubset(
+                    reader.fieldnames
+                ):
+                    raise ValueError(
+                        'FRDR Mash assembly report is missing required '
+                        'columns: Assembly_Accession and Organism_Name.'
+                    )
 
-        # Create the UniVec database folder
-        databasepath = self.create_database_folder(databasepath, 'univec')
+                output.write(
+                    '#assembly_accession\tbioproject\tbiosample\twgs_master'
+                    '\trefseq_category\ttaxid\tspecies_taxid\torganism_name\n'
+                )
+                for row in reader:
+                    accession = (row.get('Assembly_Accession') or '').strip()
+                    organism_name = (
+                        row.get('Organism_Name') or ''
+                    ).strip()
+                    if not accession or not organism_name:
+                        raise ValueError(
+                            'FRDR Mash assembly report contains a record '
+                            'without an accession or organism name.'
+                        )
 
-        # Path to the UniVec core file
-        output_file = os.path.join(databasepath, 'UniVec_core.tfa')
+                    if organism_name.startswith('['):
+                        closing_bracket = organism_name.find(']')
+                        if closing_bracket > 1:
+                            organism_name = (
+                                organism_name[1:closing_bracket] + ' '
+                                + organism_name[closing_bracket + 1:]
+                            ).strip()
+                    organism_name = ' '.join(organism_name.split())
+                    if len(organism_name.split()) == 1:
+                        organism_name = f'{organism_name} sp.'
 
-        # URL to download the UniVec core file
-        target_url = 'ftp://ftp.ncbi.nlm.nih.gov/pub/UniVec/UniVec_Core'
+                    values = (
+                        accession,
+                        'na',
+                        'na',
+                        'na',
+                        'na',
+                        'na',
+                        'na',
+                        organism_name,
+                    )
+                    output.write(
+                        '\t'.join(
+                            value.replace(',', ';')
+                            .replace('\t', ' ')
+                            .replace('\r', ' ')
+                            .replace('\n', ' ')
+                            for value in values
+                        )
+                        + '\n'
+                    )
+                    record_count += 1
 
-        # Download the UniVec core file
-        self.database_download(output_file, target_url, databasepath)
-
-        # Rename the downloaded file to have a .fasta extension
-        if os.path.isfile(output_file):
-            renamed = os.path.splitext(output_file)[0] + '.fasta'
-            shutil.copy(output_file, renamed)
+            if record_count == 0:
+                raise ValueError(
+                    'FRDR Mash assembly report contains no genome records.'
+                )
+            os.replace(temporary_path, output_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     @staticmethod
     def url_request(target_url: str, output_file: str, context: Any) -> None:
@@ -441,7 +1306,8 @@ class DatabaseSetup:
         post_id: Optional[str] = None,
         compression: str = 'tar',
         nested: bool = False,
-        complete: bool = False
+        complete: bool = False,
+        excluded_paths: tuple[str, ...] = (),
     ) -> None:
         """
         Download and extract a .tar.gz file from figshare.
@@ -456,27 +1322,41 @@ class DatabaseSetup:
             nested (bool): Whether the database is nested (default is False).
             complete (bool): Whether to create a 'complete' file after
                 extraction (default is False).
+            excluded_paths: Top-level archive directories not needed by the suite.
         """
-        logging.info('Downloading %s databases', database_name)
+        logger.info('Downloading %s databases', database_name)
 
         # Adjust the database path if nested
         if nested:
             database_path = os.path.join(database_path, database_name)
 
-        # Path to the 'complete' file indicating download completion
-        complete_file = os.path.join(database_path, 'complete')
+        # Keep separate completion markers because both archives extract into
+        # the shared database root.
+        complete_file = os.path.join(
+            database_path,
+            f'.{database_name}.complete',
+        )
+
+        if os.path.isfile(complete_file) and not self.overwrite:
+            logger.info('%s database archive is already installed', database_name)
+            return
+        if os.path.isfile(complete_file):
+            os.remove(complete_file)
 
         # Create the database directory if it doesn't exist
         os.makedirs(database_path, exist_ok=True)
 
         # Path to the downloaded tar file
-        tar_file = os.path.join(database_path, download_id)
+        tar_file = os.path.join(
+            database_path,
+            f'.{database_name}.{download_id}.archive',
+        )
 
         # Construct the target URL for downloading the file
         target_url = f'https://ndownloader.figshare.com/{f_type}/{download_id}'
         if post_id:
             target_url += f'/{post_id}'
-        logging.debug(target_url)
+        logger.debug('%s', target_url)
 
         # Download the file if the 'complete' file doesn't exist
         if not os.path.isfile(complete_file):
@@ -487,20 +1367,22 @@ class DatabaseSetup:
             database_path=database_path,
             database_name=database_name,
             compression=compression,
-            compressed_file=tar_file
+            compressed_file=tar_file,
+            excluded_paths=excluded_paths,
         )
 
         # Create the 'complete' file if specified
         if complete:
-            with open(complete_file, 'w', encoding='utf-8') as complete:
-                complete.write('')
+            with open(complete_file, 'w', encoding='utf-8') as marker_file:
+                marker_file.write('')
 
     @staticmethod
     def decompress(
         database_path: str,
         database_name: str,
         compression: str,
-        compressed_file: str
+        compressed_file: str,
+        excluded_paths: tuple[str, ...] = (),
     ) -> None:
         """
         Decompress the provided file using the appropriate library.
@@ -514,18 +1396,22 @@ class DatabaseSetup:
         """
         # Guard statement to check if the compressed file exists
         if not os.path.isfile(compressed_file):
-            logging.warning(
+            logger.warning(
                 'Compressed file %s does not exist', compressed_file
             )
             raise FileNotFoundError
 
         # Decompress based on the specified compression type
-        if compression == 'tar':
-            logging.info('Extracting %s from archives', database_name)
-            with tarfile.open(compressed_file, 'r') as tar:
-                tar.extractall(path=database_path)
+        if compression in {'tar', 'tar.gz', 'tgz'}:
+            logger.info('Extracting %s from archives', database_name)
+            with tarfile.open(compressed_file, 'r:*') as tar:
+                _safe_extract_tar(
+                    tar=tar,
+                    database_path=database_path,
+                    excluded_paths=excluded_paths,
+                )
         elif compression == 'gz':
-            logging.info('Extracting %s from archives', database_name)
+            logger.info('Extracting %s from archives', database_name)
             with gzip.open(compressed_file, 'rb') as gz:
                 file_name = os.path.basename(
                     os.path.splitext(compressed_file)[0]
@@ -547,11 +1433,11 @@ class DatabaseSetup:
                     shutil.copyfileobj(gz, output)
 
         elif compression == 'zip':
-            logging.info('Extracting %s from archives', database_name)
+            logger.info('Extracting %s from archives', database_name)
             with zipfile.ZipFile(compressed_file, 'r') as zip_file:
                 zip_file.extractall(path=database_path)
         else:
-            logging.error('Unsupported compression type: %s', compression)
+            logger.error('Unsupported compression type: %s', compression)
             return
 
         # Remove the compressed file after extraction
@@ -575,7 +1461,7 @@ class DatabaseSetup:
             extension_in (str): Input file extension (default is 'fsa').
             extension_out (str): Output file extension (default is 'tfa').
         """
-        logging.info('Downloading %s database', analysistype)
+        logger.info('Downloading %s database', analysistype)
 
         # Adjust the database path based on the analysis type
         if analysistype == 'serosippr':
@@ -586,7 +1472,9 @@ class DatabaseSetup:
 
         # Construct the git clone command
         target_call = (
-            f'git clone https://bitbucket.org/genomicepidemiology/'
+            f'GIT_TERMINAL_PROMPT=0 '
+            f'git -c http.sslVerify=false clone '
+            f'https://bitbucket.org/genomicepidemiology/'
             f'{dbname}.git {database_path}'
         )
 
@@ -602,14 +1490,24 @@ class DatabaseSetup:
                 filename = os.path.splitext(fasta)[0]
                 os.rename(fasta, f'{filename}.{extension_out}')
 
-        # Combine target files into a single file if it doesn't already exist
+        # Combine target files when the existing output is missing or invalid
         combined_file = os.path.join(database_path, 'combinedtargets.fasta')
-        if not os.path.isfile(combined_file):
+        if not self._is_valid_fasta(path=combined_file):
+            if os.path.exists(combined_file):
+                os.remove(combined_file)
             database_files = glob(
                 os.path.join(
                     database_path,
                     f'*.{extension_out}'))
+            if not database_files:
+                raise RuntimeError(
+                    f'No {extension_out} targets found in {database_path}.'
+                )
             combinetargets(database_files, database_path)
+            if not self._is_valid_fasta(path=combined_file):
+                raise RuntimeError(
+                    f'Combined targets are missing or invalid: {combined_file}'
+                )
 
     @staticmethod
     def create_database_folder(databasepath: str, database: str) -> str:
@@ -624,14 +1522,14 @@ class DatabaseSetup:
         Returns:
             str: Path to the created database folder.
         """
-        logging.info('Setting up %s database', database)
+        logger.info('Setting up %s database', database)
 
         # Construct the full path to the database folder
         database_folder_path = os.path.join(databasepath, database)
 
         # Guard statement to check if the path is valid
         if not database_folder_path:
-            logging.error(
+            logger.error(
                 'Invalid database folder path: %s', database_folder_path
             )
             return ''
@@ -657,13 +1555,22 @@ class DatabaseSetup:
             database_path (str): Path to the directory to store the database.
             complete (bool): Whether to create a 'complete' file after download
         """
-        # Path to the 'complete' file indicating download completion
-        complete_file = os.path.join(database_path, 'complete')
+        # Keep completion state specific to this downloaded file.
+        complete_file = f'{output_file}.complete'
 
-        # Check if the 'complete' file exists
-        if not os.path.isfile(complete_file):
+        # Download missing or empty files even if an old marker exists.
+        if not self._is_nonempty_file(output_file):
+            if os.path.exists(output_file):
+                os.remove(output_file)
+            if os.path.isfile(complete_file):
+                os.remove(complete_file)
             # Download the file from the target URL
             self.url_request(target_url, output_file, self.context)
+
+            if not self._is_nonempty_file(output_file):
+                raise RuntimeError(
+                    f'Download did not produce a non-empty file: {output_file}'
+                )
 
             # Create the 'complete' file if specified
             if complete:
@@ -686,11 +1593,28 @@ class DatabaseSetup:
         """
         # Path to the 'complete' file indicating clone completion
         complete_file = os.path.join(database_path, 'complete')
+        clone_exists = os.path.isfile(
+            os.path.join(database_path, '.git', 'HEAD')
+        )
 
-        # Check if the 'complete' file exists
-        if not os.path.isfile(complete_file):
-            # Clone the database repository
-            out, err = run_subprocess(target_call)
+        # Resume post-clone processing when the Git checkout already exists.
+        if not os.path.isfile(complete_file) and not clone_exists:
+            logger.info('Cloning database into %s', database_path)
+            try:
+                out, err = run_subprocess(target_call, check=True)
+            except RuntimeError as error:
+                logger.error(
+                    'Database clone failed for %s: %s',
+                    database_path,
+                    error,
+                )
+                raise
+
+            if out.strip():
+                logger.info('Clone output: %s', out.strip())
+            if err.strip():
+                logger.info('Clone messages: %s', err.strip())
+            logger.info('Database clone completed in %s', database_path)
 
             # Create the 'complete' file if specified
             if complete:
@@ -737,11 +1661,43 @@ class DatabaseSetup:
             databasepath (str): Path to the directory to store CGE databases.
             analysistype (str): Type of analysis (e.g., serosippr).
         """
-        # Construct the database name based on the analysis type
-        dbname = f'{analysistype}_db'
+        # VirulenceFinder uses a distinct repository name on Bitbucket.
+        dbname = (
+            'virulencefinder_db'
+            if analysistype == 'virulence'
+            else f'{analysistype}_db'
+        )
 
         # Download the CGE database for the specified analysis type
         self.cge_db_downloader(databasepath, analysistype, dbname)
+
+
+def _safe_extract_tar(
+    *,
+    tar: tarfile.TarFile,
+    database_path: str,
+    excluded_paths: tuple[str, ...] = (),
+) -> None:
+    """Extract reference bundles without permitting path traversal."""
+    root = os.path.realpath(database_path)
+    selected_members = []
+    for member in tar.getmembers():
+        destination = os.path.realpath(os.path.join(root, member.name))
+        if os.path.commonpath((root, destination)) != root:
+            raise ValueError(
+                f'Archive member escapes the database directory: {member.name}'
+            )
+        if member.issym() or member.islnk():
+            raise ValueError(
+                f'Archive links are not supported: {member.name}'
+            )
+        archive_root = member.name.removeprefix('./').split('/', 1)[0]
+        if archive_root not in excluded_paths:
+            selected_members.append(member)
+    if hasattr(tarfile, 'data_filter'):
+        tar.extractall(path=root, members=selected_members, filter='data')
+    else:
+        tar.extractall(path=root, members=selected_members)
 
 
 # If the script is called from the command line, then call the argument parser
@@ -752,12 +1708,28 @@ if __name__ == '__main__':
     parser.add_argument(
         '-d', '--database_path',
         required=True,
-        help='Absolute path to location to store database files. '
-        'Include any version numbers if required.'
+        help='Parent directory for the suite-specific, date-versioned '
+        'database folder.'
     )
     parser.add_argument(
-        '-c,', '--credentials',
+        '-c', '--credentials',
         help='Name and path of folder containing required rMLST credentials.'
+    )
+    parser.add_argument(
+        '-a', '--analysis-type',
+        choices=('teacup', 'cowbat'),
+        required=True,
+        help='Database suite to install.'
+    )
+    parser.add_argument(
+        '--geneseekr-source',
+        help='Use a local GeneSeekr genus-target tree instead of Figshare.'
+    )
+    parser.add_argument(
+        '--ca-bundle',
+        default=DEFAULT_CA_BUNDLE,
+        help='CA bundle used to verify Bakta database downloads '
+        f'(default: {DEFAULT_CA_BUNDLE}).'
     )
     parser.add_argument(
         '-o', '--overwrite',
@@ -765,19 +1737,6 @@ if __name__ == '__main__':
         help='Optionally allow for the overwriting of database files in '
         'the database path. Defaults to False, so if the output folder '
         'exists, that part of the download will be skipped.'
-    )
-    parser.add_argument(
-        '-s', '--sipprverse_full',
-        action='store_true',
-        help='Optionally only download the databases used in the sipprverse. '
-        'These include: genesippr, GDCS, sixteenS, ConFindr, MASH, MLST, '
-        'rMLST, ResFindr, VirulenceFinder, and SerotypeFinder'
-    )
-    parser.add_argument(
-        '-m', '--sipprverse_method',
-        action='store_true',
-        help='Optionally only download the databases used by the sipprverse '
-        'method: genesippr, sixteenS, GDCS, MASH, and ConFindr'
     )
     parser.add_argument(
         '-e', '--enterobase',
@@ -792,38 +1751,41 @@ if __name__ == '__main__':
         help='Option to include debug level logging messages.'
     )
     parser.add_argument(
-        '-r', '--rmlst',
+        '--resfinder-only',
         action='store_true',
-        help='Optionally only download the rMLST database'
-    )
-    parser.add_argument(
-        '-res', '--resfinder',
-        action='store_true',
-        help='Only download the Resfinder database'
+        help='Download only the ResFinder database (legacy utility mode).'
     )
     arguments = parser.parse_args()
 
     # Create a logger
-    logging_level = 'INFO' if not arguments.verbose else 'DEBUG'
-    logger = logging.getLogger()
-    logger.setLevel(getattr(logging, logging_level))
+    logger.setLevel(
+        getattr(
+            logging, 'INFO' if not arguments.verbose else 'DEBUG'
+        )
+    )
 
     # Create a formatter without milliseconds
     formatter = logging.Formatter(
         '%(asctime)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
     )
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+    logger.propagate = False
 
     # Create an object
     pipeline = DatabaseSetup(
         database_path=arguments.database_path,
         credentials=arguments.credentials,
         overwrite=arguments.overwrite,
-        enterobase=arguments.enterobase
+        enterobase=arguments.enterobase,
+        ca_bundle=arguments.ca_bundle,
     )
 
     # Run the appropriate analyses
-    if arguments.resfinder:
+    if arguments.resfinder_only:
         pipeline.cge_db_downloader(
             database_path=pipeline.database_path,
             analysistype='resfinder',
@@ -831,20 +1793,7 @@ if __name__ == '__main__':
         )
         raise SystemExit
 
-    # Raise an error if the credentials file was not provided
-    if not arguments.credentials:
-        logging.error(
-            'Please provide the name and path of the folder containing your '
-            'rMLST credentials with the -c argument.'
-        )
-        raise SystemExit
-
-    # Run the appropriate method
-    if arguments.sipprverse_full:
-        pipeline.sipprverse_full()
-    elif arguments.sipprverse_method:
-        pipeline.sipprverse_method()
-    elif arguments.rmlst:
-        pipeline.rmlst_method()
-    else:
-        pipeline.cowbat()
+    pipeline.install(
+        analysis_type=arguments.analysis_type,
+        geneseekr_source=arguments.geneseekr_source,
+    )
