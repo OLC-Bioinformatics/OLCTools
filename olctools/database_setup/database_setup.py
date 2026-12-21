@@ -21,10 +21,12 @@ import shutil
 import ssl
 import tarfile
 import tempfile
+import time
 from typing import (
     Any,
     Optional
 )
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -109,6 +111,18 @@ CONFINDR_MASH_SKETCH_URL = (
     'refseq_sketch/refseq.msh'
 )
 DEFAULT_CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
+SIXTEENS_REFSEQ_DIRECTORY = 'sixteens_refseq'
+SIXTEENS_EFETCH_URL = (
+    'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi'
+)
+SIXTEENS_FETCH_BATCH_SIZE = 500
+SIXTEENS_FETCH_INTERVAL_SECONDS = 0.34
+SIXTEENS_SEQUENCE_FILE = os.path.join(
+    os.path.dirname(__file__), 'sequence.txt'
+)
+SIXTEENS_RENAMING_FILE = os.path.join(
+    os.path.dirname(__file__), 'renaming.csv'
+)
 KMA_INDEX_SUFFIXES = (
     '.name', '.length.b', '.seq.b', '.comp.b'
 )
@@ -212,6 +226,10 @@ class DatabaseSetup:
         self._run_method_if_needed(
             self.sipprverse_targets,
             '.sipprverse_targets.complete',
+        )
+        self._run_method_if_needed(
+            self.sixteens_refseq_targets,
+            '.sixteens_refseq.complete',
         )
         stec_fasta = os.path.join(
             self.database_path,
@@ -349,6 +367,25 @@ class DatabaseSetup:
             return False
 
     @staticmethod
+    def _is_fasta_with_sequence(*, path: str) -> bool:
+        """Return whether a FASTA contains a header and sequence data."""
+        try:
+            has_header = False
+            has_sequence = False
+            with open(path, 'r', encoding='utf-8') as fasta:
+                for line in fasta:
+                    if line.startswith('>'):
+                        if has_header and has_sequence:
+                            return True
+                        has_header = True
+                        has_sequence = False
+                    elif has_header and line.strip():
+                        has_sequence = True
+            return has_header and has_sequence
+        except (OSError, UnicodeError):
+            return False
+
+    @staticmethod
     def _is_nonempty_file(path: str) -> bool:
         """Return whether a path is a non-empty regular file."""
         try:
@@ -450,6 +487,8 @@ class DatabaseSetup:
                     )
                     for database in ('sixteens_full', 'GDCS')
                 )
+            if folder == '.sixteens_refseq.complete':
+                return self._sixteens_refseq_is_complete(path)
             return True
 
         if folder == 'ConFindr':
@@ -516,6 +555,45 @@ class DatabaseSetup:
             )
 
         return self._directory_has_nonempty_files(path)
+
+    def _sixteens_refseq_is_complete(self, marker_path: str) -> bool:
+        """Validate the updated 16S reference tree and its source versions."""
+        try:
+            with open(marker_path, encoding='utf-8') as marker_file:
+                marker = json.load(marker_file)
+            if (
+                not isinstance(marker, dict)
+                or marker.get('sources') != self._sixteens_source_manifest()
+            ):
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+
+        reference_path = os.path.join(
+            self.database_path,
+            SIXTEENS_REFSEQ_DIRECTORY,
+            'sixteens_full',
+        )
+        bait_path = os.path.join(
+            reference_path, 'bait', 'bacterial_filtered.fa'
+        )
+        genus_fastas = glob(
+            os.path.join(reference_path, 'genera', '*', '*.fa')
+        )
+        accession_count = marker.get('accessions')
+        genus_count = marker.get('genera')
+        return (
+            type(accession_count) is int
+            and accession_count > 0
+            and type(genus_count) is int
+            and genus_count == len(genus_fastas)
+            and self._is_fasta_with_sequence(path=bait_path)
+            and bool(genus_fastas)
+            and all(
+                self._is_fasta_with_sequence(path=fasta)
+                for fasta in genus_fastas
+            )
+        )
 
     @classmethod
     def _is_valid_bakta_database(cls, database_path: str) -> bool:
@@ -810,6 +888,305 @@ class DatabaseSetup:
             complete=True,
             excluded_paths=('genesippr',),
         )
+
+    def sixteens_refseq_targets(self, database_path: str) -> None:
+        """Install the updated RefSeq 16S references beside the legacy set."""
+        accessions, renamed_headers = self._read_sixteens_sources()
+        source_manifest = self._sixteens_source_manifest()
+        marker_path = os.path.join(
+            database_path, '.sixteens_refseq.complete'
+        )
+        if os.path.isfile(marker_path):
+            os.remove(marker_path)
+
+        staging_path = tempfile.mkdtemp(
+            prefix='.sixteens_refseq.',
+            dir=database_path,
+        )
+        staged_reference_path = os.path.join(
+            staging_path, 'sixteens_full'
+        )
+        bait_path = os.path.join(
+            staged_reference_path, 'bait', 'bacterial_filtered.fa'
+        )
+        genera_path = os.path.join(staged_reference_path, 'genera')
+        os.makedirs(os.path.dirname(bait_path), exist_ok=True)
+
+        try:
+            total_batches = (
+                len(accessions) + SIXTEENS_FETCH_BATCH_SIZE - 1
+            ) // SIXTEENS_FETCH_BATCH_SIZE
+            with open(bait_path, 'w', encoding='utf-8') as bait_fasta:
+                for batch_number, start in enumerate(
+                    range(0, len(accessions), SIXTEENS_FETCH_BATCH_SIZE),
+                    start=1,
+                ):
+                    if batch_number > 1:
+                        time.sleep(SIXTEENS_FETCH_INTERVAL_SECONDS)
+                    batch = accessions[
+                        start:start + SIXTEENS_FETCH_BATCH_SIZE
+                    ]
+                    logger.info(
+                        'Fetching 16S RefSeq records, batch %s of %s',
+                        batch_number,
+                        total_batches,
+                    )
+                    request_data = urllib.parse.urlencode({
+                        'db': 'nuccore',
+                        'id': ','.join(batch),
+                        'rettype': 'fasta',
+                        'retmode': 'text',
+                    }).encode('ascii')
+                    request = urllib.request.Request(
+                        SIXTEENS_EFETCH_URL,
+                        data=request_data,
+                        headers={
+                            'Content-Type': (
+                                'application/x-www-form-urlencoded'
+                            ),
+                            'User-Agent': 'OLCTools database setup',
+                        },
+                    )
+                    with urllib.request.urlopen(
+                        request,
+                        context=self.context,
+                        timeout=300,
+                    ) as response:
+                        fasta_text = response.read().decode('utf-8')
+
+                    records = list(self._parse_fasta_records(fasta_text))
+                    returned_accessions = [
+                        header.split(maxsplit=1)[0]
+                        for header, _ in records
+                    ]
+                    if (
+                        len(returned_accessions) != len(batch)
+                        or set(returned_accessions) != set(batch)
+                    ):
+                        missing = sorted(
+                            set(batch) - set(returned_accessions)
+                        )
+                        unexpected = sorted(
+                            set(returned_accessions) - set(batch)
+                        )
+                        raise RuntimeError(
+                            'NCBI efetch returned a different accession set '
+                            f'for batch {batch_number}; missing: '
+                            f'{missing[:5]}, unexpected: {unexpected[:5]}.'
+                        )
+
+                    for header, sequence in records:
+                        accession = header.split(maxsplit=1)[0]
+                        renamed_header = renamed_headers[accession]
+                        genus = renamed_header.split('|', 1)[1].split(
+                            maxsplit=1
+                        )[0]
+                        if (
+                            not genus
+                            or genus in {'.', '..'}
+                            or '/' in genus
+                            or '\\' in genus
+                            or any(ord(character) < 32 for character in genus)
+                        ):
+                            raise ValueError(
+                                f'Unsafe genus label in 16S header: {genus!r}'
+                            )
+                        if not sequence:
+                            raise RuntimeError(
+                                f'NCBI efetch returned an empty sequence '
+                                f'for {accession}.'
+                            )
+
+                        self._write_fasta_record(
+                            fasta=bait_fasta,
+                            header=renamed_header,
+                            sequence=sequence,
+                        )
+                        genus_directory = os.path.join(genera_path, genus)
+                        os.makedirs(genus_directory, exist_ok=True)
+                        genus_fasta_path = os.path.join(
+                            genus_directory, f'{genus}.fa'
+                        )
+                        with open(
+                            genus_fasta_path, 'a', encoding='utf-8'
+                        ) as genus_fasta:
+                            self._write_fasta_record(
+                                fasta=genus_fasta,
+                                header=renamed_header,
+                                sequence=sequence,
+                            )
+
+            if not self._is_fasta_with_sequence(path=bait_path):
+                raise RuntimeError(
+                    'NCBI efetch did not produce a valid 16S FASTA.'
+                )
+            genus_fastas = glob(os.path.join(genera_path, '*', '*.fa'))
+            if not genus_fastas or any(
+                not self._is_fasta_with_sequence(path=fasta)
+                for fasta in genus_fastas
+            ):
+                raise RuntimeError(
+                    'One or more genus-specific 16S FASTAs are missing or '
+                    'invalid.'
+                )
+
+            kma_prefix = os.path.join(
+                staged_reference_path, 'kma', 'sixteens'
+            )
+            os.makedirs(os.path.dirname(kma_prefix), exist_ok=True)
+            kma_command = shlex.join([
+                'kma', 'index', '-i', bait_path, '-o', kma_prefix
+            ])
+            run_subprocess(command=kma_command, check=True)
+            if not DatabaseSetup._has_kma_index(kma_prefix):
+                raise RuntimeError(
+                    'KMA did not create a complete updated 16S index at '
+                    f'{kma_prefix}.'
+                )
+
+            output_path = os.path.join(
+                database_path, SIXTEENS_REFSEQ_DIRECTORY
+            )
+            if os.path.isdir(output_path):
+                shutil.rmtree(output_path)
+            elif os.path.exists(output_path):
+                os.remove(output_path)
+            os.replace(staging_path, output_path)
+            staging_path = ''
+
+            marker_temporary_path = marker_path + '.download'
+            try:
+                with open(
+                    marker_temporary_path, 'w', encoding='utf-8'
+                ) as marker:
+                    json.dump(
+                        {
+                            'sources': source_manifest,
+                            'accessions': len(accessions),
+                            'genera': len(genus_fastas),
+                        },
+                        marker,
+                        sort_keys=True,
+                    )
+                    marker.write('\n')
+                os.replace(marker_temporary_path, marker_path)
+            finally:
+                if os.path.exists(marker_temporary_path):
+                    os.remove(marker_temporary_path)
+        finally:
+            if staging_path and os.path.isdir(staging_path):
+                shutil.rmtree(staging_path)
+
+    @staticmethod
+    def _parse_fasta_records(fasta_text: str):
+        """Yield FASTA header and sequence pairs from one efetch response."""
+        header = None
+        sequence_parts = []
+        for line in fasta_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('>'):
+                if header is not None:
+                    yield header, ''.join(sequence_parts)
+                header = line[1:].strip()
+                if not header:
+                    raise ValueError('NCBI efetch returned an empty header.')
+                sequence_parts = []
+            elif header is None:
+                raise ValueError(
+                    'NCBI efetch returned sequence data before a FASTA '
+                    'header.'
+                )
+            else:
+                sequence_parts.append(line)
+        if header is not None:
+            yield header, ''.join(sequence_parts)
+
+    @staticmethod
+    def _write_fasta_record(*, fasta, header: str, sequence: str) -> None:
+        fasta.write(f'>{header}\n')
+        for start in range(0, len(sequence), 80):
+            fasta.write(f'{sequence[start:start + 80]}\n')
+
+    @staticmethod
+    def _read_sixteens_sources():
+        """Load and validate the bundled accession and header-map files."""
+        with open(
+            SIXTEENS_SEQUENCE_FILE, encoding='utf-8'
+        ) as sequence_file:
+            accessions = [
+                line.strip()
+                for line in sequence_file
+                if line.strip()
+            ]
+        if not accessions or len(accessions) != len(set(accessions)):
+            raise ValueError(
+                'The bundled 16S accession list is empty or contains '
+                'duplicates.'
+            )
+
+        renamed_headers = {}
+        with open(
+            SIXTEENS_RENAMING_FILE,
+            encoding='utf-8',
+            newline='',
+        ) as renaming_file:
+            for line_number, row in enumerate(
+                csv.reader(renaming_file, delimiter='\t'),
+                start=1,
+            ):
+                if len(row) != 2:
+                    raise ValueError(
+                        'The bundled 16S renaming file must contain two '
+                        f'tab-separated columns; invalid row {line_number}.'
+                    )
+                original_header, renamed_header = (
+                    value.strip() for value in row
+                )
+                original_accession = original_header.split(
+                    maxsplit=1
+                )[0]
+                renamed_accession, separator, renamed_description = (
+                    renamed_header.partition('|')
+                )
+                if (
+                    not original_accession
+                    or not separator
+                    or not renamed_description
+                    or original_accession != renamed_accession
+                    or original_accession in renamed_headers
+                ):
+                    raise ValueError(
+                        'The bundled 16S renaming file contains an invalid '
+                        f'or duplicate mapping on row {line_number}.'
+                    )
+                renamed_headers[original_accession] = renamed_header
+
+        if set(accessions) != set(renamed_headers):
+            missing = sorted(set(accessions) - set(renamed_headers))
+            unexpected = sorted(set(renamed_headers) - set(accessions))
+            raise ValueError(
+                'The bundled 16S accession and renaming files do not match; '
+                f'missing mappings: {missing[:5]}, '
+                f'unexpected mappings: {unexpected[:5]}.'
+            )
+        return accessions, renamed_headers
+
+    @staticmethod
+    def _sixteens_source_manifest():
+        """Return checksums for the bundled 16S input files."""
+        manifest = {}
+        for name, path in (
+            ('sequence', SIXTEENS_SEQUENCE_FILE),
+            ('renaming', SIXTEENS_RENAMING_FILE),
+        ):
+            digest = hashlib.sha256()
+            with open(path, 'rb') as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            manifest[name] = digest.hexdigest()
+        return manifest
 
     def confindr_targets(
         self,

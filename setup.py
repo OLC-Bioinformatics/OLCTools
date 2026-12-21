@@ -6,6 +6,9 @@ setup(
     version="1.3.9",
     packages=find_packages(),
     include_package_data=True,
+    package_data={
+        "olctools.database_setup": ["sequence.txt", "renaming.csv"],
+    },
     url="https://github.com/OLC-Bioinformatics/OLCTools",
     extras_require={
         "database-setup": [

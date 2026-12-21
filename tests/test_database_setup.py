@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
+from urllib.parse import parse_qs
+
 import pytest
 from unittest.mock import patch
 
@@ -60,6 +62,7 @@ def test_install_teacup_installs_shared_databases(tmp_path):
     setup._mlst_wrapper = Mock()
     setup._cge_db_downloader_wrapper = Mock()
     setup._validate_credentials = Mock()
+    setup.sixteens_refseq_targets = Mock()
 
     setup.install('teacup')
 
@@ -67,6 +70,9 @@ def test_install_teacup_installs_shared_databases(tmp_path):
         f'teacup-{datetime.now():%y%m%d}'
     )
     setup.sipprverse_targets.assert_called_once_with(setup.database_path)
+    setup.sixteens_refseq_targets.assert_called_once_with(
+        setup.database_path
+    )
     setup.shiga_toxin_targets.assert_called_once_with(
         database_path=setup.database_path
     )
@@ -245,9 +251,150 @@ def test_verified_mash_download_preserves_existing_file_on_checksum_error(
     assert not (tmp_path / 'existing.msh.download').exists()
 
 
+def test_sixteens_refseq_targets_downloads_and_builds_compatible_layout(
+    tmp_path, monkeypatch
+):
+    setup = _setup(tmp_path)
+    sequence_file = tmp_path / 'sequence.txt'
+    sequence_file.write_text(
+        'NR_000001.1\nNR_000002.1\n',
+        encoding='utf-8',
+    )
+    renaming_file = tmp_path / 'renaming.csv'
+    renaming_file.write_text(
+        'NR_000001.1 Bacillus subtilis 16S ribosomal RNA gene\t'
+        'NR_000001.1|Bacillus subtilis 16S ribosomal RNA gene\n'
+        'NR_000002.1 Escherichia coli 16S ribosomal RNA gene\t'
+        'NR_000002.1|Escherichia coli 16S ribosomal RNA gene\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.SIXTEENS_SEQUENCE_FILE',
+        str(sequence_file),
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.SIXTEENS_RENAMING_FILE',
+        str(renaming_file),
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.SIXTEENS_FETCH_BATCH_SIZE',
+        1,
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.time.sleep',
+        lambda _seconds: None,
+    )
+    sequences = {
+        'NR_000001.1': ('Bacillus subtilis', 'ACGTACGT'),
+        'NR_000002.1': ('Escherichia coli', 'TTGGAACC'),
+    }
+    fetched_batches = []
+    kma_commands = []
+
+    def fake_urlopen(request, **_kwargs):
+        batch = parse_qs(request.data.decode('ascii'))['id'][0].split(',')
+        fetched_batches.append(batch)
+        payload = ''.join(
+            f'>{accession} {sequences[accession][0]}\n'
+            f'{sequences[accession][1]}\n'
+            for accession in batch
+        )
+        return io.BytesIO(payload.encode('utf-8'))
+
+    def fake_run_subprocess(*, command, check):
+        assert check is True
+        kma_commands.append(shlex.split(command))
+        prefix = Path(kma_commands[-1][
+            kma_commands[-1].index('-o') + 1
+        ])
+        for suffix in ('.name', '.length.b', '.seq.b', '.comp.b'):
+            Path(f'{prefix}{suffix}').write_text(
+                'index', encoding='utf-8'
+            )
+        return '', ''
+
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.urllib.request.urlopen',
+        fake_urlopen,
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.run_subprocess',
+        fake_run_subprocess,
+    )
+
+    setup.sixteens_refseq_targets(setup.database_path)
+
+    reference_path = (
+        Path(setup.database_path)
+        / 'sixteens_refseq'
+        / 'sixteens_full'
+    )
+    bait_fasta = reference_path / 'bait' / 'bacterial_filtered.fa'
+    assert '>NR_000001.1|Bacillus subtilis 16S ribosomal RNA gene' in (
+        bait_fasta.read_text(encoding='utf-8')
+    )
+    assert '>NR_000002.1|Escherichia coli 16S ribosomal RNA gene' in (
+        (reference_path / 'genera' / 'Escherichia' / 'Escherichia.fa')
+        .read_text(encoding='utf-8')
+    )
+    assert fetched_batches == [['NR_000001.1'], ['NR_000002.1']]
+    assert len(kma_commands) == 1
+    assert kma_commands[0][:3] == ['kma', 'index', '-i']
+    assert Path(kma_commands[0][3]).parts[-3:] == (
+        'sixteens_full', 'bait', 'bacterial_filtered.fa'
+    )
+    assert Path(
+        kma_commands[0][kma_commands[0].index('-o') + 1]
+    ).parts[-3:] == ('sixteens_full', 'kma', 'sixteens')
+    assert setup._database_is_complete('.sixteens_refseq.complete')
+
+    sequence_file.write_text(
+        'NR_000001.1\nNR_000002.1\nNR_000003.1\n',
+        encoding='utf-8',
+    )
+    assert not setup._database_is_complete('.sixteens_refseq.complete')
+
+
+def test_sixteens_refseq_targets_rejects_incomplete_efetch_response(
+    tmp_path, monkeypatch
+):
+    setup = _setup(tmp_path)
+    sequence_file = tmp_path / 'sequence.txt'
+    sequence_file.write_text('NR_000001.1\n', encoding='utf-8')
+    renaming_file = tmp_path / 'renaming.csv'
+    renaming_file.write_text(
+        'NR_000001.1 Bacillus subtilis 16S ribosomal RNA gene\t'
+        'NR_000001.1|Bacillus subtilis 16S ribosomal RNA gene\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.SIXTEENS_SEQUENCE_FILE',
+        str(sequence_file),
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.SIXTEENS_RENAMING_FILE',
+        str(renaming_file),
+    )
+    monkeypatch.setattr(
+        'olctools.database_setup.database_setup.urllib.request.urlopen',
+        lambda *_args, **_kwargs: io.BytesIO(b''),
+    )
+
+    with pytest.raises(RuntimeError, match='different accession set'):
+        setup.sixteens_refseq_targets(setup.database_path)
+
+    assert not os.path.exists(
+        os.path.join(setup.database_path, '.sixteens_refseq.complete')
+    )
+    assert not os.path.exists(
+        os.path.join(setup.database_path, 'sixteens_refseq')
+    )
+
+
 def test_install_cowbat_adds_amr_and_virulence_databases(tmp_path):
     setup = _setup(tmp_path, analysis_type='cowbat')
     setup.sipprverse_targets = Mock()
+    setup.sixteens_refseq_targets = Mock()
     setup.shiga_toxin_targets = Mock()
     setup.confindr_targets = Mock()
     setup.rmlst = Mock()
@@ -260,6 +407,9 @@ def test_install_cowbat_adds_amr_and_virulence_databases(tmp_path):
 
     setup.install('cowbat')
 
+    setup.sixteens_refseq_targets.assert_called_once_with(
+        setup.database_path
+    )
     assert os.path.basename(setup.database_path) == (
         f'cowbat-{datetime.now():%y%m%d}'
     )
