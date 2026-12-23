@@ -7,8 +7,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      CONDA_PKG_PATH: /usr/share/miniconda/conda-bld/noarch
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -41,12 +39,13 @@ jobs:
         sed -i "s/{{ sha256 }}/$HASH/g" recipes/meta.yaml || true
     - name: Build Conda package
       run: |
-        conda build recipes
+        conda build recipes --output-folder "$RUNNER_TEMP/conda-bld"
+        echo "CONDA_PKG_PATH=$RUNNER_TEMP/conda-bld/noarch" >> "$GITHUB_ENV"
     - name: Upload Conda package
       uses: actions/upload-artifact@v4
       with:
         name: olctools
-        path: $CONDA_PKG_PATH/olctools-*.conda
+        path: ${{ env.CONDA_PKG_PATH }}/olctools-*.conda
     - name: Install anaconda-client
       run: |
         conda install -y anaconda-client
