@@ -3,7 +3,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="OLCTools",
-    version="1.4.2",
+    version="1.4.3",
     packages=find_packages(),
     include_package_data=True,
     package_data={

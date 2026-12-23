@@ -8,7 +8,7 @@ created.
 ## Before creating a release
 
 - Update the version in `setup.py` to match the release tag without its `v`
-  prefix. For example, tag `v1.4.2` requires package version `1.4.2`.
+  prefix. For example, tag `v1.4.3` requires package version `1.4.3`.
 - Merge the release commit into `main` before creating the tag and release.
 - In repository or organization Actions settings, allow these actions as
   **separate patterns**:
@@ -33,6 +33,11 @@ build completed and that the package is available from the Conda channel before
 updating downstream environment files.
 
 ## Troubleshooting
+
+If `setup-miniconda` fails with `No installed conda 'base' environment found`,
+configure the action to install a distribution by setting
+`miniconda-version: "latest"` (or `miniforge-version: "latest"`) in its `with`
+inputs.
 
 If a run fails at startup because an action is not allowed, fix the Actions
 allowlist before triggering another run. GitHub may mark a startup-failure run

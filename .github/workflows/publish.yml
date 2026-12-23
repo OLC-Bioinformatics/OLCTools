@@ -17,6 +17,7 @@ jobs:
       with:
         activate-environment: olctools_env
         python-version: 3.13
+        miniconda-version: "latest"
         auto-activate-base: false
         channels: conda-forge
     - name: Install Conda build
