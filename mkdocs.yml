@@ -12,3 +12,5 @@ pages:
         - Jellyfish.md
         - KMC.md
         - Mash.md
+    - Releases:
+        - Conda.md
