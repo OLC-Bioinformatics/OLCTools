@@ -1,23 +1,42 @@
 # Conda package releases
 
 OLCTools Conda packages are built and published by the
-`Build, Publish and Release Conda Package` GitHub Actions workflow.
+`Build, Publish and Release Conda Package` GitHub Actions workflow in
+`.github/workflows/publish.yml`. The workflow runs when a GitHub release is
+created.
 
-## Creating a release
+## Before creating a release
 
-1. Update the version in `setup.py` and merge the release changes into `main`.
-2. Create a GitHub release from the corresponding version tag, using the
-   `v` prefix (for example, `v1.4.1`).
-3. Confirm that the workflow completes successfully in the repository's
-   Actions tab.
-4. Confirm that the package is available from the `olcbioinformatics` Conda
-   channel before updating downstream environment files.
+- Update the version in `setup.py` to match the release tag without its `v`
+  prefix. For example, tag `v1.4.2` requires package version `1.4.2`.
+- Merge the release commit into `main` before creating the tag and release.
+- In repository or organization Actions settings, allow these actions as
+  **separate patterns**:
+  - `actions/checkout@*`
+  - `actions/upload-artifact@*`
+  - `conda-incubator/setup-miniconda@*`
 
-The workflow takes the package version from the release tag, builds the recipe
-in `recipes/`, and uploads the resulting package as a workflow artifact. If the
-`OLCBIOINFORMATICS_ANACONDA_API_TOKEN` repository secret is configured, it also
-publishes the package to the `olcbioinformatics` Anaconda channel.
+Putting multiple patterns into one newline-separated entry does not allow each
+action; GitHub treats that entry as one pattern.
 
-The workflow requires the repository's GitHub Actions policy to allow
-`actions/checkout`, `actions/upload-artifact`, and
-`conda-incubator/setup-miniconda`.
+## Creating and checking a release
+
+Create a GitHub release from a version tag using the `v` prefix. The workflow
+uses that tag to set the package version, builds the recipe in `recipes/`, and
+uploads the resulting package as a workflow artifact. If the
+`OLCBIOINFORMATICS_ANACONDA_API_TOKEN` repository secret is configured, it
+also publishes the package to the `olcbioinformatics` Anaconda channel. Without
+the secret, the workflow skips the channel upload.
+
+Check the workflow run in the repository's Actions tab. Confirm both that the
+build completed and that the package is available from the Conda channel before
+updating downstream environment files.
+
+## Troubleshooting
+
+If a run fails at startup because an action is not allowed, fix the Actions
+allowlist before triggering another run. GitHub may mark a startup-failure run
+as non-rerunnable. This workflow is triggered by release creation, so if that
+release cannot be rerun, create a new release with a new version tag after
+correcting the policy; do not reuse the existing release tag or an already
+published package version.
